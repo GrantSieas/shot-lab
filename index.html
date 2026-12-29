@@ -105,40 +105,53 @@
 
     <div class="card" id="liveCard">
       <h2>Go live</h2>
-      <p>Point a camera at yourself and shoot. Each shot is spotted, measured and called out shortly after. Uses the same shot set-up.</p>
+      <p>The camera fills the screen. Each shot is measured and called out, and makes and misses are counted as you shoot. Record the session to have it analysed when you finish.</p>
       <div class="fields">
         <label>Measure to call out <select id="liveMeasure"></select></label>
         <label>Camera <select id="liveCamera"><option value="environment">Back</option><option value="user">Front or webcam</option></select></label>
       </div>
-      <div class="row"><button id="liveStart" class="primary">Start live mode</button><span id="liveStatus" role="status"></span></div>
-      <div id="livePanel" hidden>
-        <div id="liveSignal" role="status"><strong></strong><span></span></div>
-        <div id="liveView"><video id="liveVideo" muted playsinline></video><canvas id="liveSkeleton"></canvas></div>
-        <div id="liveValue"></div>
-        <p id="liveNote" role="status">No shots yet.</p>
-        <p id="liveSpeed"></p>
-        <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say it aloud</label>
-        <label class="check"><input type="checkbox" id="liveSound" checked> Beep when ready for the next shot</label>
-        <button id="liveStop">Stop</button>
-      </div>
+      <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say it aloud</label>
+      <label class="check"><input type="checkbox" id="liveSound" checked> Beep when ready for the next shot</label>
+      <div class="row"><button id="liveStart" class="primary">Open the camera</button><span id="liveStatus" role="status"></span></div>
       <details>
         <summary>Tips for live mode</summary>
         <ul>
-          <li>On an iPhone, open this page in <strong>Safari</strong>. The Claude app does not allow the camera.</li>
-          <li>Put the phone upright and level, about waist to chest height and 4 to 5 metres away. <strong>Your feet must be in the picture</strong>, with space above your head for your raised arm.</li>
-          <li>Stand so your <strong>shooting-hand side faces the camera</strong>, nearer the edge furthest from the basket.</li>
-          <li>Wait for the big <strong>Shoot</strong> signal. If it says “Fix the view”, do what it asks first.</li>
-          <li><strong>Hold</strong> means it saw your shot, so keep your arm up. <strong>Wait</strong> means it is reading it. Two rising beeps mean it is ready again; your phone must not be on silent.</li>
-          <li>Ball release angle takes several seconds longer than the others, because the ball has to be followed too. For the quickest result, choose another measure to call out.</li>
-          <li>How long you hold your follow-through is not measured live. Film and upload for that.</li>
-          <li>Set Auto-Lock to Never for the session, plug in if you can, and keep this page open.</li>
-          <li>Filming at 60 fps and uploading is still finer for timing. Video from live mode stays on this device and is not saved.</li>
+          <li>On an iPhone, open this page in <strong>Safari</strong> or from its home screen icon. The Claude app does not allow the camera.</li>
+          <li>Turn the phone <strong>sideways</strong> on a tripod, level, side-on to you. You (feet included) and the hoop both need to be in the picture, with sky above for the ball. Upright, the hoop rarely fits, so you tap each result instead.</li>
+          <li>Stand so your <strong>shooting-hand side faces the camera</strong>.</li>
+          <li><strong>Mark the hoop</strong> by tapping it, then size the ring to the rim. Roughly right is enough.</li>
+          <li>The coloured edge is the signal. <strong>Shoot</strong>: ready. <strong>Hold</strong>: it saw your shot, so keep your arm up. <strong>Wait</strong>: it is reading it. Two rising beeps mean ready again; your phone must not be on silent.</li>
+          <li>The count can be wrong, most likely on rim-outs or a ball that drops just in front of the net. Tap <strong>Made</strong> or <strong>Missed</strong> to correct the last shot. Shots it cannot judge are kept for you to settle at the end.</li>
+          <li>Recordings stop at 10 minutes. The video stays on this device; save it from the recap if you want to keep it.</li>
+          <li>Set Auto-Lock to Never for the session, plug in if you can, and keep this page open until the analysis is done.</li>
+          <li>Ball release angle takes several seconds longer than the others, because the ball has to be followed too.</li>
         </ul>
       </details>
     </div>
 
     </div>
     </div>
+
+    <div id="livePanel" role="dialog" aria-label="Live camera" hidden>
+      <div id="liveView"><video id="liveVideo" muted playsinline></video><canvas id="liveSkeleton"></canvas>
+        <svg id="liveOver" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><ellipse id="ring" hidden></ellipse></svg></div>
+      <div id="liveTop">
+        <div class="end"><button id="liveStop" aria-label="Close the camera"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button><span id="recTime" hidden></span></div>
+        <div id="liveCount" role="group" aria-label="Tap to correct the last shot">
+          <button data-count="make"><b>0</b> Made</button><button data-count="miss"><b>0</b> Missed</button><span data-count="unsure" hidden><b>0</b> Unsure</span></div>
+        <div class="end right"><button id="hoopAgain" hidden>Hoop</button></div>
+      </div>
+      <p id="liveTip" role="status"></p>
+      <div id="aim" hidden><p id="aimText"></p>
+        <div class="row"><button id="ringLess" aria-label="Smaller ring" hidden>−</button><button id="ringMore" aria-label="Bigger ring" hidden>+</button><button id="ringDone" class="go" hidden>Count at this hoop</button><button id="noHoop">No hoop in view</button></div></div>
+      <div id="liveFoot">
+        <div id="liveSignal" role="status"><strong></strong><span></span></div>
+        <div id="liveRead"><div id="liveValue"></div><div><p id="liveNote" role="status"></p><p id="liveSpeed"></p></div></div>
+      </div>
+      <div id="liveTaps" hidden><button data-count="miss">Miss</button><button data-count="make" class="go">Make</button></div>
+      <button id="liveRec" hidden><i></i><span>Record</span></button>
+    </div>
+    <div id="recap" hidden></div>
     <div id="results"></div>
   </section>
 

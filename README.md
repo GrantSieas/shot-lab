@@ -1,6 +1,6 @@
 # Shot Lab
 
-A basketball shooting analyser that runs entirely in the browser. It measures shooting form from video or a live camera, logs makes and misses, and compares the two to help show whether misses come from mechanics or something else.
+A basketball shooting analyser that runs entirely in the browser. It measures shooting form from video or a live camera, counts makes and misses, and compares the two to help show whether misses come from mechanics or something else.
 
 ## Run it
 
@@ -14,7 +14,7 @@ Then open http://localhost:8000. On a phone the camera needs HTTPS, for example 
 
 ## Your data
 
-- Video is processed on the device. It is never uploaded or saved.
+- Video is processed on the device and never uploaded. A recorded session is kept only while the page is open, unless you tap Save video.
 - Shots are saved in that browser only when the app is hosted here, so a phone and a laptop keep separate records. Use Export CSV on the Shots tab to back them up.
 
 ## Files
@@ -23,7 +23,8 @@ Then open http://localhost:8000. On a phone the camera needs HTTPS, for example 
 | --- | --- |
 | `app.js` | Interface, storage and video processing |
 | `analysis.js` | Shot detection, measurements and statistics |
-| `live.js`, `tracker-worker.js` | Live camera mode |
+| `live.js`, `tracker-worker.js` | Full-screen live camera mode |
+| `rim.js` | Counts makes and misses from the picture around the hoop |
 | `court.js`, `evidence.js` | Court map; research behind the feedback |
 | `vendor/` | MediaPipe Tasks Vision and its models (Apache 2.0) |
 | `fonts/` | Barlow Condensed, Inter and JetBrains Mono (SIL Open Font License) |

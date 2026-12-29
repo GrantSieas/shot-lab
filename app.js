@@ -3,19 +3,20 @@ import { METRICS, smooth, activeWindows, findShots, measure, compare, unusual, w
   MIN_AREA, areaStats, conditionEffect, missPattern } from './analysis.js';
 import { AREAS, area, courtSvg } from './court.js';
 import { startLive } from './live.js';
+import { EYE, eye, judgeEye } from './rim.js';
 import { formAdvice, SOURCES, TYPICAL } from './evidence.js';
 
 const $ = (id) => document.getElementById(id);
 
 // Tiny DOM helper. Strings become text nodes, never markup.
 function h(tag, attrs = {}, ...kids) {
-  const svg = ['svg', 'circle', 'polyline', 'line', 'rect', 'text', 'title', 'path', 'g'].includes(tag);
+  const svg = ['svg', 'circle', 'polyline', 'ellipse', 'line', 'rect', 'text', 'title', 'path', 'g'].includes(tag);
   const el = svg ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (v !== false && v != null) el.setAttribute(k, v === true ? '' : v);
   }
-  el.append(...kids.flat().filter((c) => c != null && c !== false));
+  el.append(...kids.flat(3).filter((c) => c != null && c !== false));
   return el;
 }
 
@@ -165,6 +166,9 @@ async function openVideo(file) {
   v.src = URL.createObjectURL(file);
   v.load();
   await meta;
+  if (v.duration === Infinity) { // some browsers leave the length out of their own recordings
+    v.currentTime = 1e7; await once(v, 'seeked', 20000); v.currentTime = 0; await once(v, 'seeked', 20000);
+  }
   const fps = await playAndTime(v);
   if (v.readyState < 2) await once(v, 'loadeddata', 20000);
   return { video: v, fps };
@@ -374,48 +378,9 @@ $('files').addEventListener('change', async (e) => {
   $('files').disabled = true; $('progress').hidden = false; $('message').textContent = '';
   const problems = [], received = [];
   for (const [n, file] of files.entries()) {
-    try {
-      const label = files.length > 1 ? `Clip ${n + 1} of ${files.length}: ` : '';
-      $('progressText').textContent = label + 'loading the pose model…';
-      $('bar').value = 0;
-      await loadModel();
-      const { video, fps } = await openVideo(file);
-      received.push(describe(file, video, fps));
-      let stage = '', began = 0;
-      const data = await track(video, fps, Number(cfg.slow), cfg.hand, (name, p) => {
-        const now = performance.now();
-        if (name !== stage) { stage = name; began = now; }
-        const left = (now - began) / 1000 * (1 - p) / p;
-        const eta = now - began > 4000 && p > 0.03 ? (left > 90 ? `, about ${Math.round(left / 60)} min left` : `, about ${Math.max(5, Math.round(left / 5) * 5)} s left`) : '';
-        $('bar').value = p; $('progressText').textContent = `${label}${name}, ${Math.round(p * 100)}%${eta}`;
-      });
-      const found = findShots(data.frames, cfg.hand);
-      const { seen } = data;
-      if (!found.length) {
-        problems.push(seen < 0.5
-          ? `${file.name}: could not see a person in most frames. Check lighting and framing.`
-          : `${file.name}: no shot detected. Check the shooting hand setting, and that your raised wrist stays in frame.`);
-        continue;
-      }
-      if (seen < 0.8) problems.push(`${file.name}: you were only visible to the tracker in ${Math.round(seen * 100)}% of frames, so shots may be missing or wrong. Film closer, so you fill at least half the height of the picture.`);
-      if (data.confirmed < 0.9) problems.push(`${file.name}: this browser could not confirm that every frame was in step, so check that the skeleton sits on your body before trusting the numbers.`);
-      video.cards = found.length;
-      for (const [s, shot] of found.entries()) {
-        let ball = null, { release } = shot;
-        if (cfg.view === 'side') {
-          try {
-            ball = await takeTurn(video, () => trackBall(video, data, release, cfg.hand, (p) => {
-              $('bar').value = (s + p) / found.length; $('progressText').textContent = `${label}Following the ball, shot ${s + 1} of ${found.length}`;
-            }));
-          } catch (err) {
-            if (cancelled) throw err;
-            console.error(err); // the body measures are still good without the ball
-          }
-        }
-        release = settleRelease(data.frames, release, ball);
-        $('results').append(await shotCard(file, video, data, release, cfg, s, found.length, ball));
-      }
-    } catch (err) {
+    const say = (p, text) => { $('bar').value = p; $('progressText').textContent = (files.length > 1 ? `Clip ${n + 1} of ${files.length}: ` : '') + text; };
+    try { const got = await analyse(file, cfg, say, (card) => $('results').append(card)); received.push(got.note); problems.push(...got.problems); }
+    catch (err) {
       if (!cancelled) console.error(err);
       problems.push(`${file.name}: ${err.message || 'could not be analysed.'}`);
       if (cancelled) break;
@@ -424,6 +389,49 @@ $('files').addEventListener('change', async (e) => {
   $('message').replaceChildren(...received, ...problems.map((p) => h('p', { class: 'warn' }, p)));
   $('files').disabled = false; $('files').value = ''; $('progress').hidden = true;
 });
+
+// Finds and measures every shot in a video. known(video, data, release) may supply a result.
+async function analyse(file, cfg, say, place, known) {
+  const problems = [];
+  say(0, 'loading the pose model…');
+  await loadModel();
+  const { video, fps } = await openVideo(file);
+  const note = describe(file, video, fps);
+  let stage = '', began = 0;
+  const data = await track(video, fps, Number(cfg.slow), cfg.hand, (name, p) => {
+    const now = performance.now();
+    if (name !== stage) { stage = name; began = now; }
+    const left = (now - began) / 1000 * (1 - p) / p;
+    const eta = now - began > 4000 && p > 0.03 ? (left > 90 ? `, about ${Math.round(left / 60)} min left` : `, about ${Math.max(5, Math.round(left / 5) * 5)} s left`) : '';
+    say(p, `${name}, ${Math.round(p * 100)}%${eta}`);
+  });
+  const found = findShots(data.frames, cfg.hand);
+  const { seen } = data;
+  if (!found.length) {
+    problems.push(seen < 0.5
+      ? `${file.name}: could not see a person in most frames. Check lighting and framing.`
+      : `${file.name}: no shot detected. Check the shooting hand setting, and that your raised wrist stays in frame.`);
+    return { note, problems };
+  }
+  if (seen < 0.8) problems.push(`${file.name}: you were only visible to the tracker in ${Math.round(seen * 100)}% of frames, so shots may be missing or wrong. Film closer, so you fill at least half the height of the picture.`);
+  if (data.confirmed < 0.9) problems.push(`${file.name}: this browser could not confirm that every frame was in step, so check that the skeleton sits on your body before trusting the numbers.`);
+  video.cards = found.length;
+  for (const [s, shot] of found.entries()) {
+    let ball = null, { release } = shot;
+    if (cfg.view === 'side') {
+      try {
+        ball = await takeTurn(video, () => trackBall(video, data, release, cfg.hand, (p) => say((s + p) / found.length, `Following the ball, shot ${s + 1} of ${found.length}`)));
+      } catch (err) {
+        if (cancelled) throw err;
+        console.error(err); // the body measures are still good without the ball
+      }
+    }
+    const outcome = await known?.(video, data, release);
+    release = settleRelease(data.frames, release, ball);
+    place(await shotCard(file, video, data, release, cfg, s, found.length, ball, outcome));
+  }
+  return { note, problems };
+}
 
 // The arm-based release repeats better from shot to shot, so the ball only
 // overrules it when the two clearly disagree.
@@ -449,7 +457,7 @@ function trackingAdvice(problem, hand, view) {
   return 'Your shooting arm was hard to see, so arm measures may be blank. Keep your raised hand inside the picture, and try brighter light or a plainer background.';
 }
 
-async function shotCard(file, video, data, release, cfg, index, count, ball) {
+async function shotCard(file, video, data, release, cfg, index, count, ball, outcome) {
   const { frames, times } = data;
   const record = {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -505,19 +513,22 @@ async function shotCard(file, video, data, release, cfg, index, count, ball) {
       for (const b of missRow.querySelectorAll('button')) b.classList.toggle('on', b.dataset.dir === record.missDir);
       dirty();
     } }, d[0].toUpperCase() + d.slice(1))));
-  const resultButtons = ['make', 'miss'].map((r) => h('button', { class: r, onclick: () => {
+  const mark = (r) => {
     record.result = r;
     resultButtons.forEach((b, i) => b.classList.toggle('on', ['make', 'miss'][i] === r));
     missRow.hidden = r !== 'miss';
     if (r === 'make') record.missDir = '';
     saveButton.disabled = false;
-    dirty();
-  } }, icon(MARK[r]), r === 'make' ? 'Make' : 'Miss'));
-  const saveButton = h('button', { class: 'primary', disabled: true, onclick: async () => {
+    dirty(); card.shot.changed?.();
+  };
+  const resultButtons = ['make', 'miss'].map((r) => h('button', { class: r, onclick: () => mark(r) }, icon(MARK[r]), r === 'make' ? 'Make' : 'Miss'));
+  const save = async () => {
     saveButton.disabled = true; saveState.textContent = 'Saving…';
     try { await ready; await store.save({ ...record }); saved = true; saveState.textContent = 'Saved.'; saveButton.textContent = 'Update'; }
     catch { saveState.textContent = 'Could not save. Try again.'; saveButton.disabled = false; }
-  } }, 'Save shot');
+    card.shot.changed?.();
+  };
+  const saveButton = h('button', { class: 'primary', disabled: true, onclick: save }, 'Save shot');
   // Moving to a new spot mid-video usually means the later shots moved too.
   const setSpot = (id) => { record.zone = id; record.type = area(id).type; spot.value = id; dirty(); };
   const spot = h('select', { onchange: () => { setSpot(spot.value); for (const later of video.spots.slice(index + 1)) later(spot.value); } },
@@ -542,46 +553,220 @@ async function shotCard(file, video, data, release, cfg, index, count, ball) {
     h('div', { class: 'tap choice' }, resultButtons),
     missRow,
     h('label', {}, count > 1 ? 'Shot from (later unsaved shots in this video follow)' : 'Shot from', spot),
-    h('div', { class: 'row' }, saveButton, h('button', { onclick: () => { if (video.stills) video.stills.fill(null); else if (--video.cards === 0) URL.revokeObjectURL(video.src); card.remove(); } }, 'Dismiss'), saveState),
+    h('div', { class: 'row' }, saveButton, h('button', { onclick: () => { if (video.stills) video.stills.fill(null); else if (--video.cards === 0) URL.revokeObjectURL(video.src); card.remove(); card.shot.changed?.(); } }, 'Dismiss'), saveState),
     metricsBox)));
+  card.shot = { mark, save, outcome, get result() { return record.result; }, get unsaved() { return record.result && !saveButton.disabled; } };
+  if (['make', 'miss'].includes(outcome?.result)) mark(outcome.result);
   update();
   await show(release);
   return card;
 }
 
 // ---------- live mode ----------
-let live = null, liveCount = 0, recentLive = [];
-const liveSay = (text) => { $('liveStatus').textContent = text; };
+// One session at a time: its shots as they are read, and the recording if there is one.
+let live = null, session = null, recentLive = [], tipTimer = 0, tapFor = null;
+const panel = $('livePanel'), MAX_RECORDING = 9 * 60 + 55;
+const liveSay = (text, stay) => { $('liveStatus').textContent = $('liveTip').textContent = text; clearTimeout(tipTimer); if (text && !stay) tipTimer = setTimeout(() => { $('liveTip').textContent = ''; }, 7000); };
 
 $('liveStart').addEventListener('click', async () => {
-  $('liveStart').disabled = true; liveSay('Asking for the camera…');
+  $('liveStart').disabled = true; liveSay('Asking for the camera…', true);
   // Sound and speech must first be switched on by a tap.
   try { tones ??= new (window.AudioContext ?? window.webkitAudioContext)(); tones.resume(); if (ownVoice) ownVoice.speak(''); } catch { tones = null; }
   let stream = null;
   try {
     if (!navigator.mediaDevices?.getUserMedia || !HTMLVideoElement.prototype.requestVideoFrameCallback) throw new DOMException('', 'NotAllowedError');
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: $('liveCamera').value }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
-    const video = $('liveVideo'); video.srcObject = stream; await video.play();
-    $('livePanel').hidden = false; $('files').disabled = true; phase = frameNow = null; showSignal();
-    liveSay('Loading the tracker. The first time takes a little while…');
-    const view = $('view').value, hand = $('hand').value;
-    let session = null; cancelled = false;
-    live = { stop() { session?.stop(); stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; } };
-    const mine = live, watch = watchFraming(hand);
-    stream.getVideoTracks()[0].addEventListener('ended', () => { if (live === mine) endLive('The camera stopped.'); });
-    session = await startLive({ video, hand, withBall: view === 'side', onPhase: (p) => { setPhase(p); $('liveSkeleton').width = 1; }, // clears the last skeleton, which would freeze while a shot is read
-      onSkip: (missed) => liveSay(missed ? 'I missed part of that shot, so it was not counted. Wait for Shoot before the next one.' : 'That did not look like a full shot, so it was skipped.'),
-      onPose: (lm, W, H, fresh) => { const c = $('liveSkeleton'); c.width = W; c.height = H; if (lm && fresh) skeleton(c, lm, 1, hand); watch(lm, H); },
-      onShot: (shot) => liveShot(shot, view, hand), finishShot: finishLiveShot, onError: (err) => { console.error(err); endLive(err.message); } });
-    if (live !== mine) { session.stop(); return; } // stopped while loading
-    liveSay(''); setPhase('shoot');
+    const video = $('liveVideo'), view = $('view').value, hand = $('hand').value; video.srcObject = stream; await video.play();
+    panel.hidden = false; document.body.classList.add('live'); $('files').disabled = true; $('recap').hidden = true; phase = frameNow = tapFor = null;
+    try { panel.requestFullscreen?.()?.catch(() => {}); } catch { /* the page still covers the window */ }
+    for (const id of ['liveValue', 'liveNote', 'liveSpeed']) $(id).textContent = '';
+    showSignal(); $('liveStop').hidden = false; $('liveRec').hidden = true; $('liveRec').classList.remove('on'); $('liveRec').lastElementChild.textContent = 'Record'; $('recTime').hidden = true;
+    cancelled = false;
+    const mine = session = { view, hand, shots: [], hoop: null, size: [video.videoWidth, video.videoHeight], cfg: { ...Object.fromEntries([...SETTINGS, 'session'].map((k) => [k, $(k).value])), slow: 1 } };
+    let tracker = null, lock = null, body = 0;
+    const turned = () => { if (live?.of !== mine || !video.videoWidth || (video.videoWidth === mine.size[0] && video.videoHeight === mine.size[1])) return;
+      mine.size = [video.videoWidth, video.videoHeight]; const had = mine.hoop; mine.hoop = null; tracker?.setHoop(null); layout(); if (view === 'side') setMode('aim'); if (had) liveSay('The phone was turned. Mark the hoop again.'); };
+    video.addEventListener('resize', turned);
+    live = { of: mine, setHoop: (hoop) => tracker?.setHoop(hoop), ringSize: () => body ? body * 0.1 : Math.max(...mine.size) * 0.022, record: () => startRecording(mine, stream),
+      async stop() { video.removeEventListener('resize', turned); tracker?.stop(); lock?.release().catch(() => {});
+        try { await mine.recorder?.finish(); } finally { stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; }
+        await tracker?.done(); } };
+    layout(); renderCount(); setMode(view === 'side' ? 'aim' : 'manual');
+    navigator.wakeLock?.request('screen').then((l) => { if (live?.of === mine) lock = l; else l.release(); }, () => {});
+    stream.getVideoTracks()[0].addEventListener('ended', () => { if (live?.of === mine) endLive('The camera stopped.'); });
+    liveSay('Loading the tracker. The first time takes a little while…', true);
+    const watch = watchFraming(hand);
+    const got = await startLive({ video, hand, withBall: view === 'side', onPhase: (p) => { setPhase(p); $('liveSkeleton').width = 1; }, // clears the last skeleton, which would freeze while a shot is read
+      onSkip: (missed) => { tapFor = null; liveSay(missed ? 'I missed part of that shot, so it was not counted. Wait for Shoot before the next one.' : 'That did not look like a full shot, so it was skipped.'); },
+      onPose: (lm, W, H, fresh) => { const c = $('liveSkeleton'); c.width = W; c.height = H; if (lm && fresh) skeleton(c, lm, 1, hand); if (lm) body = Math.abs(lm[hand === 'left' ? 27 : 28].y - lm[0].y) * mine.size[0] / W; watch(lm, H); },
+      onShot: (shot) => liveShot(shot, view, hand), finishShot: finishLiveShot,
+      onResult: (shot, { result, clip }) => { if (shot.by === 'you') return; shot.clip = clip; setResult(shot, result); },
+      onHoop: (state, hoop) => { if (live?.of !== mine) return; mine.hoop = hoop; drawRing(); panel.classList.toggle('lost', state === 'lost');
+        if (state === 'lost') liveSay('I cannot find the hoop. If the phone moved, tap Hoop and mark it again.', true); else if (state === 'moved') liveSay('The phone moved a little, so the ring moved with the hoop.'); else liveSay(''); },
+      onError: (err) => { console.error(err); endLive(err.message); } });
+    if (live?.of !== mine) { got.stop(); return; } // stopped while loading
+    tracker = got; if (mine.hoop) tracker.setHoop(mine.hoop);
+    liveSay(''); setPhase('shoot'); $('liveRec').hidden = !window.MediaRecorder;
   } catch (err) {
     stream?.getTracks().forEach((t) => t.stop());
     if (err.message === 'stopped') return;
-    endLive(err.name === 'NotAllowedError' ? 'The camera is not available here. The Claude app blocks it, so open this page in Safari or Chrome instead. If you are already in a browser, allow camera access for claude.ai.'
+    endLive(err.name === 'NotAllowedError' ? 'The camera is not available here. The Claude app blocks it, so open this page in Safari or Chrome instead. If you are already in a browser, allow camera access for this site.'
       : err.name === 'NotFoundError' ? 'No camera was found on this device.' : err.message || 'Live mode could not start.');
   }
 });
+
+// ---- marking the hoop. The overlay is drawn in the video's own pixels.
+function layout() { $('liveOver').setAttribute('viewBox', `0 0 ${session.size.join(' ')}`); drawRing(); }
+function drawRing() {
+  const { hoop } = session, ring = $('ring');
+  ring.toggleAttribute('hidden', !hoop || panel.dataset.mode === 'manual');
+  if (hoop) for (const [k, v] of Object.entries({ cx: hoop.x, cy: hoop.y, rx: hoop.r, ry: hoop.r * 0.42 })) ring.setAttribute(k, v);
+}
+function setMode(mode) {
+  panel.dataset.mode = mode;
+  $('aim').hidden = mode !== 'aim'; $('liveFoot').hidden = mode === 'aim'; $('liveTaps').hidden = mode !== 'manual'; $('hoopAgain').hidden = mode === 'aim' || session.view !== 'side';
+  const placed = !!session.hoop;
+  for (const id of ['ringLess', 'ringMore', 'ringDone']) $(id).hidden = !placed;
+  $('aimText').textContent = placed ? 'Fit the ring to the rim. Tap again to move it.' : 'Tap the hoop, so makes and misses can be counted.';
+  drawRing();
+}
+function placeRing(e) {
+  if (panel.dataset.mode !== 'aim' || !session || (e.type === 'pointermove' && !e.buttons)) return;
+  const p = new DOMPoint(e.clientX, e.clientY).matrixTransform($('liveOver').getScreenCTM().inverse());
+  session.hoop = { x: p.x, y: p.y, r: session.hoop?.r ?? live.ringSize() }; setMode('aim');
+}
+for (const type of ['pointerdown', 'pointermove']) $('liveOver').addEventListener(type, placeRing);
+const resizeRing = (k) => { session.hoop.r = Math.max(6, Math.min(session.size[0] / 6, session.hoop.r * k)); drawRing(); };
+$('ringLess').addEventListener('click', () => resizeRing(1 / 1.12)); $('ringMore').addEventListener('click', () => resizeRing(1.12));
+$('ringDone').addEventListener('click', () => { panel.classList.remove('lost'); live.setHoop(session.hoop); setMode('auto'); liveSay(''); });
+$('noHoop').addEventListener('click', () => { session.hoop = null; live.setHoop(null); setMode('manual'); liveSay('Tap Make or Miss after each shot.'); });
+$('hoopAgain').addEventListener('click', () => setMode('aim'));
+
+// ---- the count
+function renderCount(pop) {
+  for (const kind of ['make', 'miss', 'unsure']) {
+    const n = session.shots.filter((s) => s.result === kind).length, el = $('liveCount').querySelector(`[data-count=${kind}]`);
+    el.firstElementChild.textContent = n; if (kind === 'unsure') el.hidden = !n;
+    el.classList.toggle('pop', pop === kind);
+  }
+  if (pop) setTimeout(() => $('liveCount').querySelector('.pop')?.classList.remove('pop'), 1500);
+}
+function setResult(shot, result) {
+  shot.result = result; if (shot.card && result !== 'unsure') shot.card.shot.mark(result);
+  if (shot.card) shot.card.shot.outcome = shot;
+  if (live?.of.shots.includes(shot)) renderCount(result);
+}
+// A tap marks the last shot, or the one being read when results are tapped by hand.
+panel.addEventListener('click', (e) => {
+  const kind = e.target.closest('button[data-count]')?.dataset.count, last = session?.shots.at(-1);
+  if (!kind) return;
+  if (panel.dataset.mode === 'manual' && (phase === 'hold' || phase === 'wait')) { tapFor = kind; liveSay('Got it. Counting once the shot is read.'); }
+  else if (last) { last.by = 'you'; last.clip = null; setResult(last, kind); }
+  else liveSay('No shot to mark yet.');
+});
+
+// ---- recording
+function startRecording(mine, stream) {
+  const type = ['video/mp4;codecs=avc1.42E01F', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+  const rec = new MediaRecorder(stream, { ...(type && { mimeType: type }), videoBitsPerSecond: 4e6 }), parts = [];
+  rec.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+  const ended = new Promise((resolve) => { rec.onstop = resolve; });
+  rec.onstart = () => { mine.recordedFrom = performance.now(); };
+  rec.start(1000);
+  const from = performance.now(), clock = () => { const t = Math.floor((performance.now() - from) / 1000); $('recTime').textContent = `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`; if (t >= MAX_RECORDING) endLive('Recording stopped at 10 minutes.'); };
+  const timer = setInterval(clock, 500); clock(); $('recTime').hidden = false;
+  mine.recorder = { async finish() {
+    clearInterval(timer);
+    if (rec.state !== 'inactive') rec.stop();
+    await Promise.race([ended, wait(5000)]);
+    const kind = (rec.mimeType || type || 'video/mp4').split(';')[0], now = new Date();
+    if (parts.length) mine.file = new File(parts, `Session ${localDate()} ${now.toTimeString().slice(0, 5).replace(':', '.')}.${kind.includes('mp4') ? 'mp4' : 'webm'}`, { type: kind, lastModified: now.getTime() });
+  } };
+}
+$('liveRec').addEventListener('click', () => {
+  if (session.recorder) { endLive('Session finished.'); return; }
+  try { live.record(); } catch (err) { console.error(err); liveSay('This browser could not start recording. Shots are still being measured.'); return; }
+  $('liveStop').hidden = true; $('liveRec').classList.add('on'); $('liveRec').lastElementChild.textContent = 'Finish';
+  liveSay('Recording. Keep the phone still.');
+});
+
+// ---- after the session
+async function endLive(text) {
+  const ending = live, mine = ending?.of; live = null;
+  panel.hidden = true; document.body.classList.remove('live'); if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  $('liveStart').disabled = false; liveSay(text);
+  if (!ending) { $('files').disabled = false; return; }
+  mine.busy = { p: 0, text: 'Finishing up…' };
+  if (mine.shots.length || mine.recorder) { renderRecap(mine); $('recap').scrollIntoView(); }
+  try { await ending.stop(); } catch (err) { console.error(err); }
+  mine.cards = mine.shots.map((s) => s.card).filter(Boolean);
+  $('results').hidden = true; // so a live card is not saved and then replaced
+  if (mine.file) await analyseRecording(mine);
+  $('results').hidden = false;
+  mine.busy = null; $('files').disabled = false;
+  if (mine.shots.length || mine.file) renderRecap(mine);
+}
+
+// The recording gives finer pictures and catches shots the live view missed. Results already
+// counted carry over; the rest are judged from the video.
+async function analyseRecording(mine) {
+  const cards = [], used = new Set(), c = document.createElement('canvas');
+  $('liveStart').disabled = true;
+  const lock = await navigator.wakeLock?.request('screen').catch(() => null); // a sleeping phone would stop the analysis
+  try {
+    const got = await analyse(mine.file, mine.cfg, (p, text) => { mine.busy = { p, text }; renderRecap(mine); }, (card) => cards.push(card), async (video, data, release) => {
+      const at = data.frames[release].t, when = (s) => Math.abs((s.releasedAt - mine.recordedFrom) / 1000 - at);
+      const twin = mine.shots.filter((s) => !used.has(s) && when(s) < 0.8).sort((a, b) => when(a) - when(b))[0];
+      if (twin) used.add(twin);
+      if (twin?.result === 'make' || twin?.result === 'miss') return { result: twin.result };
+      const hoop = twin?.hoop ?? mine.hoop, clip = []; if (!hoop) return null;
+      for (let t = at + 0.2; t < Math.min(at + 3.4, video.duration - 0.05); t += 1 / 20) { if (cancelled) throw new Error('Cancelled.'); await seek(video, t); clip.push({ t, px: eye(c, video, hoop) }); }
+      const verdict = judgeEye(clip);
+      return { ...verdict, clip: verdict.result === 'unsure' ? clip.filter((_, i) => i % 2 === 0).map((v) => v.px) : null };
+    });
+    mine.problems = got.problems;
+  } catch (err) {
+    if (!cancelled) console.error(err);
+    mine.problems = [cancelled ? 'Analysis stopped. The shots read live are below.' : `The recording could not be analysed. The shots read live are below, and you can still save the video.`];
+    cards.length = 0;
+  }
+  $('liveStart').disabled = false; lock?.release().catch(() => {});
+  if (!cards.length) return;
+  for (const s of used) s.card?.remove(); // the recording's card replaces the live one
+  $('results').prepend(...cards);
+  mine.cards = [...cards, ...mine.shots.filter((s) => !used.has(s) && s.card).map((s) => s.card)];
+}
+
+function renderRecap(mine) {
+  const box = $('recap'), { busy } = mine;
+  if (mine !== session && busy) return;
+  const cards = (mine.cards ?? []).filter((c) => c.isConnected), results = busy ? mine.shots.map((s) => s.result) : cards.map((c) => c.shot.result);
+  const made = results.filter((r) => r === 'make').length, decided = made + results.filter((r) => r === 'miss').length;
+  const open = busy ? [] : cards.filter((c) => !c.shot.result), unsaved = busy ? [] : cards.filter((c) => c.shot.unsaved);
+  for (const c of cards) c.shot.changed = () => { if (!mine.busy) renderRecap(mine); };
+  const status = h('span', { role: 'status' });
+  box.hidden = false;
+  if (busy && box.querySelector('progress') && box.dataset.of === String(mine.shots.length)) { box.querySelector('progress').value = busy.p; box.querySelector('.now').textContent = busy.text; return; }
+  box.dataset.of = busy ? mine.shots.length : '';
+  box.replaceChildren(...[h('span', { class: 'chip' }, 'Session finished'),
+    h('h2', {}, decided ? `${made} of ${decided} made` : results.length ? `${results.length} ${results.length === 1 ? 'shot' : 'shots'}` : busy ? 'Reading your session' : 'No shots found'),
+    busy ? [h('p', { class: 'now' }, busy.text), h('progress', { max: 1, value: busy.p }), h('p', { class: 'muted' }, 'Keep this page open until it finishes.'),
+      mine.recorder ? h('div', { class: 'row' }, h('button', { onclick: () => { cancelled = true; } }, 'Stop analysing')) : '']
+      : [...(mine.problems ?? []).map((p) => h('p', {}, p)),
+        cards.length ? h('p', {}, unsaved.length ? 'Each shot is below. Check them, then save.' : open.length ? '' : 'All shots are saved.') : '',
+        h('div', { class: 'row' }, unsaved.length ? h('button', { class: 'primary', onclick: async (e) => { e.target.disabled = true; for (const c of unsaved) await c.shot.save(); } }, `Save ${unsaved.length} ${unsaved.length === 1 ? 'shot' : 'shots'}`) : '',
+          mine.file ? h('button', { onclick: () => saveFile(mine.file.name, mine.file, mine.file.type, status) }, 'Save video') : '', status),
+        open.length ? [h('h3', {}, `${open.length} ${open.length === 1 ? 'shot' : 'shots'} to check`), ...open.map(checkRow)] : '']].flat(3));
+}
+// A shot that could not be judged, with its moments at the hoop playing in a loop.
+function checkRow(card) {
+  const clip = card.shot.outcome?.clip, screen = clip?.length ? h('canvas', { width: EYE, height: EYE, role: 'img', 'aria-label': 'The ball at the hoop' }) : null;
+  if (screen) { const ctx = screen.getContext('2d'); let i = 0;
+    const play = () => { if (i && !screen.isConnected) return; ctx.putImageData(new ImageData(new Uint8ClampedArray(clip[i++ % clip.length]), EYE, EYE), 0, 0); setTimeout(play, i % clip.length ? 80 : 700); }; play(); }
+  return h('div', { class: 'check1' }, screen, h('div', {}, h('strong', {}, card.querySelector('h3').textContent.split(',')[0]), h('small', {}, screen ? 'Too close to call' : 'Did it go in?')),
+    h('button', { onclick: () => card.shot.mark('miss') }, 'Miss'), h('button', { class: 'make', onclick: () => card.shot.mark('make') }, 'Make'));
+}
+
 // Says what to change until the whole body is in view, so shots are not wasted.
 const FRAMING = { nobody: 'I cannot see you yet.', feet: 'Feet out of view. Step back, or move the camera back.', far: 'You look small. Come closer.', headroom: 'Not enough space above you. Tilt the camera up or step back.', ok: 'Whole body in view.' };
 function watchFraming(hand) {
@@ -596,18 +781,16 @@ function watchFraming(hand) {
     wasOk ||= now === 'ok';
   };
 }
-function endLive(text) {
-  live?.stop(); live = null;
-  $('livePanel').hidden = true; $('liveStart').disabled = false; $('files').disabled = false; liveSay(text);
-}
-$('liveStop').addEventListener('click', () => endLive(recentLive.length ? 'Stopped. Mark each shot below as a make or miss, then save it.' : 'Stopped.'));
-document.addEventListener('visibilitychange', () => { if (document.hidden && live) endLive('Live mode stopped because the page was hidden.'); });
+$('liveStop').addEventListener('click', () => endLive('Session finished.'));
+document.addEventListener('visibilitychange', () => { if (document.hidden && live) endLive('The session ended because the page was hidden.'); });
 
 for (const v of ['side', 'front']) for (const d of METRICS[v]) if (!d.rough && d.key !== 'followHold' && !$('liveMeasure').querySelector(`[value="${d.key}"]`)) $('liveMeasure').append(h('option', { value: d.key }, d.label));
 
 // As soon as the body is tracked: show the number, unless it is the one that needs the ball.
 function liveShot(shot, view, hand) {
-  shot.n = ++liveCount; shot.view = view; shot.hand = hand;
+  session.shots.push(shot);
+  shot.n = session.shots.length; shot.of = session; shot.view = view; shot.hand = hand; shot.result = null; shot.hoop = session.hoop;
+  if (tapFor) { shot.by = 'you'; setResult(shot, tapFor); tapFor = null; }
   shot.cfg = { ...Object.fromEntries([...SETTINGS, 'session'].map((k) => [k, $(k).value])), view, hand };
   const body = measure(shot.data.frames, shot.release, hand, view);
   if (view === 'side' && $('liveMeasure').value === 'releaseAngle') {
@@ -624,13 +807,14 @@ async function finishLiveShot(shot, detectBall) {
     catch (err) { if (err.message !== 'stopped') console.error(err); }
     release = settleRelease(data.frames, release, ball);
   }
-  const card = await shotCard({ name: `Live shot ${n}`, lastModified: Date.now() }, source, data, release, cfg, 0, 1, ball);
+  const card = await shotCard({ name: `Live shot ${n}`, lastModified: Date.now() }, source, data, release, cfg, 0, 1, ball, shot);
+  shot.card = card; if (['make', 'miss'].includes(shot.result) && card.shot.result !== shot.result) card.shot.mark(shot.result);
   $('results').prepend(card);
   recentLive.push({ source, release });
   if (recentLive.length > 20) { const old = recentLive.shift(); old.source.forget(old.release); } // older shots keep one picture
   const got = measure(data.frames, release, hand, view);
   if (view === 'side') got.metrics.releaseAngle = ball?.angle ?? null;
-  if (n === liveCount && (shot.said === undefined || shot.said !== got.metrics[shot.key])) callOut(shot, got); // the ball moved the release
+  if (live?.of === shot.of && n === shot.of.shots.length && (shot.said === undefined || shot.said !== got.metrics[shot.key])) callOut(shot, got); // the ball moved the release
 }
 
 // Report one number, against the player's own makes. Single shots are noisy, so it only
@@ -659,7 +843,7 @@ function setPhase(next) {
 }
 function showSignal() {
   const bad = phase === 'shoot' && frameNow && frameNow !== 'ok';
-  $('liveSignal').className = bad ? 'fix' : phase ?? '';
+  $('liveSignal').className = panel.dataset.signal = bad ? 'fix' : phase ?? '';
   $('liveSignal').firstElementChild.textContent = bad ? 'Fix the view' : SIGNAL[phase] ?? 'Starting';
   $('liveSignal').lastElementChild.textContent = bad ? FRAMING[frameNow] : { shoot: frameNow ? FRAMING.ok : 'Looking for you…', hold: 'Shot seen. Keep your arm up.', wait: 'Reading your shot.' }[phase] ?? '';
 }
@@ -693,21 +877,23 @@ function csv() {
   return [[...cols, ...keys].join(','), ...sortShots().map((s) =>
     [...cols.map((c) => cell(s[c])), ...keys.map((k) => cell(s.metrics[k]))].join(','))].join('\n');
 }
-async function exportCsv(status) {
-  const data = csv(), filename = 'shot-lab.csv';
+const exportCsv = (status) => saveFile('shot-lab.csv', csv(), 'text/csv', status);
+async function saveFile(filename, data, type, status) {
+  const file = new File([data], filename, { type }), video = type.startsWith('video');
   try {
     if (window.claude) {
       const downloads = await window.claude.use('downloads');
       if (!downloads) throw new Error('unavailable');
       await downloads.save({ filename, data });
-    } else if (navigator.standalone && navigator.canShare?.({ files: [new File([data], filename, { type: 'text/csv' })] })) {
-      // Opened from the iPhone home screen, where a plain download can fail.
-      await navigator.share({ files: [new File([data], filename, { type: 'text/csv' })] });
+    } else if ((navigator.standalone || (video && matchMedia('(pointer: coarse)').matches)) && navigator.canShare?.({ files: [file] })) {
+      // From the iPhone home screen a plain download can fail, and sharing can put a video in Photos.
+      await navigator.share({ files: [file] });
     } else {
-      const a = h('a', { href: URL.createObjectURL(new Blob([data], { type: 'text/csv' })), download: filename });
+      const a = h('a', { href: URL.createObjectURL(file), download: filename });
       a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     }
-  } catch (e) { status.textContent = e.name === 'AbortError' ? '' : 'The download did not happen.'; }
+  } catch (e) { status.textContent = e.name === 'AbortError' ? '' : 'The file was not saved.'; }
 }
 
 function renderShots() {
