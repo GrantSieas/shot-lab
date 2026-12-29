@@ -700,11 +700,14 @@ async function exportCsv(status) {
       const downloads = await window.claude.use('downloads');
       if (!downloads) throw new Error('unavailable');
       await downloads.save({ filename, data });
+    } else if (navigator.standalone && navigator.canShare?.({ files: [new File([data], filename, { type: 'text/csv' })] })) {
+      // Opened from the iPhone home screen, where a plain download can fail.
+      await navigator.share({ files: [new File([data], filename, { type: 'text/csv' })] });
     } else {
       const a = h('a', { href: URL.createObjectURL(new Blob([data], { type: 'text/csv' })), download: filename });
       a.click();
     }
-  } catch { status.textContent = 'The download did not happen.'; }
+  } catch (e) { status.textContent = e.name === 'AbortError' ? '' : 'The download did not happen.'; }
 }
 
 function renderShots() {

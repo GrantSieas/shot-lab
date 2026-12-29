@@ -27,5 +27,6 @@ Then open http://localhost:8000. On a phone the camera needs HTTPS, for example 
 | `court.js`, `evidence.js` | Court map; research behind the feedback |
 | `vendor/` | MediaPipe Tasks Vision and its models (Apache 2.0) |
 | `fonts/` | Barlow Condensed, Inter and JetBrains Mono (SIL Open Font License) |
+| `icons/`, `manifest.webmanifest` | Home screen icon and settings |
 
 Measurements are estimates from a single camera and have not been validated against motion capture.
