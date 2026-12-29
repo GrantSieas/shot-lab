@@ -17,22 +17,23 @@ export const AREAS = [
 export const area = (id) => AREAS.find((a) => a.id === id);
 
 // h: element helper. look(area) -> { lines: [big, small], strength: 0..1 | null, name }
-// scored: areas without a strength are shown as bare asphalt
+// scored: a results map. Otherwise a picker, with a ring on each area that has no text.
 // Court paint from dark (low) to pale (high); dark text takes over once the paint is light.
-const LOW = [15, 71, 54], HIGH = [223, 240, 200];
+const LOW = [74, 64, 114], HIGH = [233, 226, 255];
 const shade = (s) => `rgb(${LOW.map((c, i) => Math.round(c + (HIGH[i] - c) * s)).join(' ')})`;
 
 export function courtSvg(h, { selected, onpick, look, scored = false }) {
-  return h('svg', { viewBox: '-2 -2 504 424', class: 'court', role: 'group', 'aria-label': 'Half court, basket at the top' },
+  return h('svg', { viewBox: '-2 -2 504 424', class: 'court' + (scored ? '' : ' picker'), role: 'group', 'aria-label': 'Half court, basket at the top' },
     // The free-throw circle is drawn last so it sits on top of the paint.
     [...AREAS.slice(1), AREAS[0]].map((a) => {
       const { lines, strength, name } = look(a), [x, y] = a.at, on = selected === a.id;
       const pick = () => onpick(a.id);
-      const shape = { class: 'fill' + (scored && strength == null ? ' bare' : ''), style: strength == null ? null : `fill:${shade(strength)}` };
+      const shape = { class: 'fill', style: strength == null ? null : `fill:${shade(strength)}` };
       const draw = (attrs) => a.d ? h('path', { d: a.d, ...attrs }) : h('circle', { cx: x, cy: y, r: 33, ...attrs });
-      return h('g', { class: 'area' + (on ? ' on' : '') + (strength > 0.38 ? ' pale' : ''), 'data-area': a.id, tabindex: 0, role: 'button', 'aria-pressed': String(on), 'aria-label': name, onclick: pick,
+      return h('g', { class: 'area' + (on ? ' on' : '') + (strength > 0.35 ? ' pale' : ''), 'data-area': a.id, tabindex: 0, role: 'button', 'aria-pressed': String(on), 'aria-label': name, onclick: pick,
         onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } } },
       h('title', {}, name), draw(shape),
+      scored || lines.length ? null : h('circle', { cx: x, cy: y, r: on ? 11 : 9, class: 'dot' }),
       lines.map((t, i) => h('text', { x, y: y + (lines.length === 1 ? 11 : i ? 24 : 3), class: i ? 'small' : 'big' }, t)));
     }),
     // Outline of the chosen area, on top so its neighbours do not cover it.

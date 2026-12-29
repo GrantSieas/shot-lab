@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 
 // Tiny DOM helper. Strings become text nodes, never markup.
 function h(tag, attrs = {}, ...kids) {
-  const svg = ['svg', 'circle', 'line', 'rect', 'text', 'title', 'path', 'g'].includes(tag);
+  const svg = ['svg', 'circle', 'polyline', 'line', 'rect', 'text', 'title', 'path', 'g'].includes(tag);
   const el = svg ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
@@ -21,6 +21,8 @@ function h(tag, attrs = {}, ...kids) {
 
 const TYPE = { ft: 'Free throw', mid: 'Two-pointer', three: 'Three' };
 const AREA_NAMES = Object.fromEntries(AREAS.map((a) => [a.id, a.label]));
+const icon = (d) => h('svg', { class: 'i', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, h('path', { d }));
+const MARK = { make: 'M5 12.5l4.5 4.5L19 7', miss: 'M6 6l12 12M18 6L6 18' };
 const fmt = (def, v) => v == null || !Number.isFinite(v) ? '–' : v.toFixed(def.dp) + def.unit;
 
 // ---------- storage: private per-person database, else this browser ----------
@@ -322,7 +324,7 @@ function draw(canvas, video, frame, hand, ball) {
   if (video.stills && !video.image) return;
   ctx.drawImage(video.image ?? video, 0, 0, canvas.width, canvas.height);
   if (ball) {
-    ctx.strokeStyle = '#ffd400'; ctx.lineWidth = Math.max(1.5, canvas.height / 360);
+    ctx.strokeStyle = '#dcfb55'; ctx.lineWidth = Math.max(1.5, canvas.height / 360);
     for (const p of ball.points) { ctx.beginPath(); ctx.arc(p.x * k, p.y * k, p.w * k / 2, 0, 7); ctx.stroke(); }
   }
   if (frame?.lm) skeleton(canvas, frame.lm, k, hand);
@@ -331,7 +333,7 @@ function draw(canvas, video, frame, hand, ball) {
 function skeleton(canvas, points, k, hand) {
   const ctx = canvas.getContext('2d');
   const lm = points.map((p) => ({ x: p.x * k, y: p.y * k, v: p.v })), u = Math.max(2, canvas.height / 220);
-  ctx.lineWidth = u; ctx.strokeStyle = '#ffffff'; ctx.fillStyle = '#ffd400';
+  ctx.lineWidth = u; ctx.strokeStyle = '#ffffff'; ctx.fillStyle = '#dcfb55';
   for (const [a, b] of BONES) {
     ctx.globalAlpha = Math.min(lm[a].v, lm[b].v) > 0.5 ? 0.9 : 0.3;
     ctx.beginPath(); ctx.moveTo(lm[a].x, lm[a].y); ctx.lineTo(lm[b].x, lm[b].y); ctx.stroke();
@@ -510,7 +512,7 @@ async function shotCard(file, video, data, release, cfg, index, count, ball) {
     if (r === 'make') record.missDir = '';
     saveButton.disabled = false;
     dirty();
-  } }, r === 'make' ? 'Make' : 'Miss'));
+  } }, icon(MARK[r]), r === 'make' ? 'Make' : 'Miss'));
   const saveButton = h('button', { class: 'primary', disabled: true, onclick: async () => {
     saveButton.disabled = true; saveState.textContent = 'Saving…';
     try { await ready; await store.save({ ...record }); saved = true; saveState.textContent = 'Saved.'; saveButton.textContent = 'Update'; }
@@ -524,7 +526,7 @@ async function shotCard(file, video, data, release, cfg, index, count, ball) {
   function dirty() { if (saved) { saveButton.disabled = false; saveState.textContent = 'Unsaved changes.'; } }
 
   const explain = h('p', { class: 'muted' }, ball
-      ? 'Yellow circles show where the ball was followed. Check that they sit on it, and that the release frame is right. If not, scrub to the right frame and set it.'
+      ? 'Lime circles show where the ball was followed. Check that they sit on it, and that the release frame is right. If not, scrub to the right frame and set it.'
       : 'The release frame is an estimate from arm extension. If it is wrong, scrub to the right frame and set it.'
         + (cfg.view === 'side' ? ' The ball could not be followed on this shot, so its release angle is blank. Often it leaves the picture too soon: stand nearer the edge furthest from the basket.' : ''));
   const card = h('div', { class: 'card shot' },
@@ -760,7 +762,7 @@ function stripPlot(row) {
   const svg = h('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${row.def.label}: makes and misses` });
   [['Makes', row.makes, 18, 'var(--make)'], ['Misses', row.misses, 46, 'var(--miss)']].forEach(([name, vals, y, color]) => {
     svg.append(h('text', { x: 0, y: y + 4 }, name), h('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: 'var(--line)' }));
-    vals.forEach((v, i) => svg.append(h('circle', { cx: x(v), cy: y + ((i % 3) - 1) * 5, r: name === 'Makes' ? 4.5 : 3.8, fill: name === 'Makes' ? color : 'var(--bg)', stroke: name === 'Makes' ? 'var(--bg)' : color, 'stroke-width': name === 'Makes' ? 1.5 : 2.2 },
+    vals.forEach((v, i) => svg.append(h('circle', { cx: x(v), cy: y + ((i % 3) - 1) * 5, r: name === 'Makes' ? 4.5 : 3.8, fill: name === 'Makes' ? color : 'var(--panel)', stroke: name === 'Makes' ? 'var(--panel)' : color, 'stroke-width': name === 'Makes' ? 1.5 : 2.2 },
       h('title', {}, fmt(row.def, v)))));
     if (vals.length) svg.append(h('rect', { x: x(mean(vals)) - 1.5, y: y - 12, width: 3, height: 24, fill: 'var(--text)' }, h('title', {}, `Mean ${fmt(row.def, mean(vals))}`)));
   });
@@ -898,8 +900,8 @@ function renderCourt() {
       unplaced ? h('p', { class: 'warn' }, `${unplaced} saved ${unplaced === 1 ? 'shot has' : 'shots have'} no court spot. Set it in the Shots tab to include ${unplaced === 1 ? 'it' : 'them'}.`) : null),
     h('div', {}, ...(court.zone ? areaDetail(area(court.zone), of(court.zone)) : []),
     stats.length ? h('div', { class: 'card' }, h('h2', {}, 'All areas'), h('p', { class: 'muted' }, 'Per shot is the average points each attempt earns. Strong and Struggling mean clearly different from your other areas.'), h('div', { class: 'scroll' }, h('table', {},
-      h('thead', {}, h('tr', {}, ['Area', 'Made', 'Rate', 'Per shot', 'Verdict'].map((t, i) => h('th', { class: i && i < 4 ? 'num' : null }, t)))),
-      h('tbody', {}, [...stats].sort((a, b) => b.pps - a.pps).map((r) => h('tr', {}, h('td', {}, area(r.zone).label), h('td', { class: 'num' }, `${r.made}/${r.n}`),
+      h('thead', {}, h('tr', {}, ['Area', '', 'Made', 'Rate', 'Per shot', 'Verdict'].map((t, i) => h('th', { class: i > 1 && i < 5 ? 'num' : null }, t)))),
+      h('tbody', {}, [...stats].sort((a, b) => b.pps - a.pps).map((r) => h('tr', {}, h('td', {}, area(r.zone).label), h('td', {}, h('span', { class: 'meter', 'aria-hidden': 'true' }, h('i', { style: `width:${r.rate * 100}%` }))), h('td', { class: 'num' }, `${r.made}/${r.n}`),
         h('td', { class: 'num' }, pct(r.rate)), h('td', { class: 'num' }, r.pps.toFixed(2)), h('td', {}, r.points === 1 ? 'Not ranked' : AREA_VERDICT[r.verdict]))))))) : '')));
 }
 
@@ -911,7 +913,7 @@ function areaDetail(a, r) {
   const avg = (def, v) => (v.length ? fmt(def, mean(v)) : '–');
   const sessions = [...new Set(shots.map((s) => s.session))].slice(-6);
   return [h('div', { class: 'card', id: 'area' },
-    h('h2', {}, a.label, h('span', { class: 'badge' }, a.points === 1 ? 'Not ranked' : AREA_VERDICT[r.verdict])),
+    h('h2', {}, a.label, h('span', { class: `badge ${a.points === 1 ? '' : r.verdict}` }, a.points === 1 ? 'Not ranked' : AREA_VERDICT[r.verdict])),
     h('p', {}, h('strong', {}, `${r.made} of ${r.n} made, ${pct(r.rate)}`), `. Your true rate here is probably between ${pct(r.range[0])} and ${pct(r.range[1])}. Worth ${r.pps.toFixed(2)} points per shot.`),
     misses.length ? h('p', {}, 'Misses: ' + ['short', 'long', 'left', 'right'].map((d) => `${d} ${misses.filter((s) => s.missDir === d).length}`).join(', ')) : h('p', { class: 'muted' }, 'No miss directions marked here.'),
     h('p', {}, 'By session: ' + sessions.map((d) => `${d} ${rate(shots.filter((s) => s.session === d))}`).join(', ')),
@@ -943,7 +945,7 @@ function renderInsights() {
   const rows = compare(shots, filters.view);
   const flagged = unusual(shots, filters.view);
   const summary = h('div', { class: 'card' },
-    h('div', { class: 'tally' }, h('div', {}, h('b', {}, String(makes)), 'filmed makes'), h('div', {}, h('b', {}, String(misses)), 'filmed misses')),
+    h('div', { class: 'tally' }, h('div', {}, h('b', {}, String(makes)), 'filmed makes'), h('div', {}, h('b', {}, String(misses)), 'filmed misses'), h('div', {}, h('b', {}, pct(makes / shots.length)), 'make rate')),
     makes >= MIN_PER_GROUP && misses >= MIN_PER_GROUP
       ? h('p', {}, `With this many shots, only differences of about d = ${detectableD(makes, misses).toFixed(1)} or larger are likely to be detected. “No clear difference” does not mean there is none.`)
       : h('p', {}, `Comparisons start at ${MIN_PER_GROUP} makes and ${MIN_PER_GROUP} misses. Around 30 of each gives a much more useful picture.`),
@@ -1020,12 +1022,12 @@ function buildLog() {
   const setTried = h('input', { type: 'number', inputmode: 'numeric', min: 1, max: 200, id: 'setTried' });
   const setNote = h('p', { class: 'warn', role: 'status', hidden: true });
   $('view-log').replaceChildren(h('div', { class: 'two' },
-    h('div', { class: 'card' }, h('h2', {}, 'Quick log'), h('div', { id: 'logCourt' })), h('div', {}, h('div', { class: 'card' },
+    h('div', { class: 'card' }, h('h2', {}, 'Shot map'), h('div', { id: 'logBoard', class: 'board' }), h('div', { id: 'logCourt' })), h('div', {}, h('div', { class: 'card' },
       h('p', { id: 'logWhere', role: 'status' }),
-      h('div', { class: 'tap' }, h('button', { id: 'logMake', class: 'make', onclick: () => add({ r: 1 }) }, 'Make'), h('button', { id: 'logMiss', class: 'miss', onclick: () => add({ r: 0 }) }, 'Miss')),
+      h('div', { class: 'tap' }, h('button', { id: 'logMake', class: 'make', onclick: () => add({ r: 1 }) }, icon(MARK.make), 'Make'), h('button', { id: 'logMiss', class: 'miss', onclick: () => add({ r: 0 }) }, icon(MARK.miss), 'Miss')),
       h('div', { class: 'dirs', id: 'logDirs' }, h('span', {}, 'Where did the last miss go?'), ['short', 'long', 'left', 'right'].map((d) => h('button', { 'data-dir': d, onclick: () =>
         changeLog((list) => list.map((e, i) => (i === list.length - 1 ? { ...e, d: e.d === d ? '' : d } : e))) }, d[0].toUpperCase() + d.slice(1)))),
-      h('div', { class: 'row' }, h('button', { id: 'logUndo', onclick: () => changeLog((list) => list.slice(0, -1)) }, 'Undo last'), h('span', { id: 'logStatus', class: 'muted', role: 'status' }, logStatusText)),
+      h('div', { class: 'row' }, h('button', { id: 'logUndo', onclick: () => changeLog((list) => list.slice(0, -1)) }, icon('M9 7L4 12l5 5M4 12h11a5 5 0 0 1 0 10h-2'), ' Undo last'), h('span', { id: 'logStatus', class: 'muted', role: 'status' }, logStatusText)),
       h('p', { class: 'muted' }, 'If you also film and save a shot, do not log it here too, or it will count twice.')),
     h('div', { class: 'card fields' }, pick('logFatigue', 'Fatigue', { fresh: 'Fresh', moderate: 'Moderate', tired: 'Tired' }),
       pick('logPressure', 'Pressure', { none: 'None', some: 'Timed, contested or game-like' }), pick('logHand', 'Shooting hand', { right: 'Right', left: 'Left' })),
@@ -1050,7 +1052,11 @@ function renderLog() {
     onpick: (id) => { logArea = id; renderLog(); $('logCourt').querySelector(`[data-area="${id}"]`).focus({ preventScroll: true }); },
     look: (a) => { const list = mine.filter((s) => s.zone === a.id); return { lines: list.length ? [tally(list)] : a.id === 'ft' ? ['FT'] : [], strength: null, name: `${a.label}${list.length ? `, ${tally(list)} made` : ''}` }; } }));
   const here = mine.filter((s) => s.zone === logArea);
-  $('logWhere').replaceChildren(h('strong', {}, area(logArea).label), h('span', {}, `${here.length ? tally(here) + ' here' : 'No shots here yet'}${mine.length ? `, ${tally(mine)} in all` : ''}`));
+  $('logWhere').replaceChildren(h('strong', {}, area(logArea).label), h('span', {}, here.length ? `${tally(here)} here` : 'No shots here yet'));
+  const made = mine.filter((s) => s.result === 'make').length, run = mine.slice(-25);
+  $('logBoard').replaceChildren(h('div', {}, h('span', { class: 'chip live' }, 'Logging'), `${mine.length} ${mine.length === 1 ? 'shot' : 'shots'}`),
+    h('div', { class: 'score' }, h('span', {}, h('b', {}, String(made).padStart(2, '0')), 'Makes'), h('span', {}, h('b', {}, mine.length ? pct(made / mine.length) : '–'), 'Accuracy')),
+    h('div', { class: 'run', 'aria-hidden': 'true' }, Array.from({ length: 25 }, (_, i) => h('i', { class: run[i]?.result }))));
   const missed = last && last.n == null && !last.r;
   $('logDirs').classList.toggle('off', !missed);
   for (const b of $('logDirs').querySelectorAll('button')) { b.disabled = !missed; b.classList.toggle('on', !!missed && last.d === b.dataset.dir); }
@@ -1058,8 +1064,9 @@ function renderLog() {
 }
 
 // ---------- tabs ----------
+for (const b of document.querySelectorAll('[data-goto]')) b.addEventListener('click', () => $(b.dataset.goto).scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }));
 function route() {
-  const tab = ['log', 'shots', 'court', 'insights'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'analyse';
+  const tab = document.body.dataset.tab = ['log', 'shots', 'court', 'insights'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'analyse';
   for (const t of ['analyse', 'log', 'shots', 'court', 'insights']) $('view-' + t).hidden = t !== tab;
   for (const a of document.querySelectorAll('nav a')) { a.classList.toggle('active', a.hash === '#' + tab); a.toggleAttribute('aria-current', a.hash === '#' + tab); }
   if (tab === 'log') renderLog();
@@ -1068,7 +1075,7 @@ function route() {
   if (tab === 'insights') renderInsights();
 }
 function refresh() {
-  $('shotCount').textContent = store.shots.length ? `(${store.shots.length})` : '';
+  $('shotCount').textContent = store.shots.length ? `${store.shots.length} ${store.shots.length === 1 ? 'shot' : 'shots'}` : '';
   route();
 }
 $('spotPicker').open = window.innerWidth > 800; // room for it beside the video controls
