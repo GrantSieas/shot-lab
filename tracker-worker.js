@@ -9,12 +9,12 @@ const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 let pose = null, ball = null, stamp = 0;
 
 const jobs = {
-  async start({ withBall }) {
+  async start({ model }) {
     const probe = typeof OffscreenCanvas === 'undefined' ? null : new OffscreenCanvas(1, 1);
     if (!probe?.getContext('webgl2')) throw new Error('This browser cannot track live. On an iPhone, update to the latest iOS and make sure Lockdown Mode is off.');
     const { PoseLandmarker, ObjectDetector } = await import('./vendor/vision_bundle.mjs');
-    pose = await PoseLandmarker.createFromOptions(wasm, { baseOptions: { modelAssetBuffer: decode((await import('./vendor/pose_model.js')).default), delegate: 'CPU' }, runningMode: 'VIDEO', numPoses: 1 });
-    if (withBall) ball = await ObjectDetector.createFromOptions(wasm, { baseOptions: { modelAssetBuffer: decode((await import('./vendor/ball_model.js')).default), delegate: 'CPU' }, runningMode: 'IMAGE', scoreThreshold: 0.3, maxResults: 4, categoryAllowlist: ['sports ball'] });
+    if (model === 'pose') pose = await PoseLandmarker.createFromOptions(wasm, { baseOptions: { modelAssetBuffer: decode((await import('./vendor/pose_model.js')).default), delegate: 'CPU' }, runningMode: 'VIDEO', numPoses: 1 });
+    if (model === 'ball') ball = await ObjectDetector.createFromOptions(wasm, { baseOptions: { modelAssetBuffer: decode((await import('./vendor/ball_model.js')).default), delegate: 'CPU' }, runningMode: 'IMAGE', scoreThreshold: 0.3, maxResults: 4, categoryAllowlist: ['sports ball'] });
   },
   pose({ image }) {
     stamp += 33;

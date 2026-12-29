@@ -94,18 +94,20 @@
 
     <div class="card">
       <h2>Go live</h2>
-      <p>Point a camera at yourself and shoot. Each shot is spotted, measured and called out a few seconds later. Uses the same shot set-up.</p>
+      <p>Point a camera at yourself and shoot. Each shot is spotted, measured and called out shortly after. Uses the same shot set-up.</p>
       <div class="fields">
         <label>Measure to call out <select id="liveMeasure"></select></label>
         <label>Camera <select id="liveCamera"><option value="environment">Back</option><option value="user">Front or webcam</option></select></label>
       </div>
       <div class="row"><button id="liveStart" class="primary">Start live mode</button><span id="liveStatus" role="status"></span></div>
       <div id="livePanel" hidden>
-        <p id="liveSeen" role="status"></p>
+        <div id="liveSignal" role="status"><strong></strong><span></span></div>
         <div id="liveView"><video id="liveVideo" muted playsinline></video><canvas id="liveSkeleton"></canvas></div>
         <div id="liveValue"></div>
         <p id="liveNote" role="status">No shots yet.</p>
+        <p id="liveSpeed"></p>
         <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say it aloud</label>
+        <label class="check"><input type="checkbox" id="liveSound" checked> Beep when ready for the next shot</label>
         <button id="liveStop">Stop</button>
       </div>
       <details>
@@ -114,8 +116,10 @@
           <li>On an iPhone, open this page in <strong>Safari</strong>. The Claude app does not allow the camera.</li>
           <li>Put the phone upright and level, about waist to chest height and 4 to 5 metres away. <strong>Your feet must be in the picture</strong>, with space above your head for your raised arm.</li>
           <li>Stand so your <strong>shooting-hand side faces the camera</strong>, nearer the edge furthest from the basket.</li>
-          <li>Wait for “Whole body in view” before your first shot. If it says something else, fix that first.</li>
-          <li>Hold your follow-through, and leave about ten seconds between shots so each one can be read.</li>
+          <li>Wait for the big <strong>Shoot</strong> signal. If it says “Fix the view”, do what it asks first.</li>
+          <li><strong>Hold</strong> means it saw your shot, so keep your arm up. <strong>Wait</strong> means it is reading it. Two rising beeps mean it is ready again; your phone must not be on silent.</li>
+          <li>Ball release angle takes several seconds longer than the others, because the ball has to be followed too. For the quickest result, choose another measure to call out.</li>
+          <li>How long you hold your follow-through is not measured live. Film and upload for that.</li>
           <li>Set Auto-Lock to Never for the session, plug in if you can, and keep this page open.</li>
           <li>Filming at 60 fps and uploading is still finer for timing. Video from live mode stays on this device and is not saved.</li>
         </ul>

@@ -553,23 +553,26 @@ const liveSay = (text) => { $('liveStatus').textContent = text; };
 
 $('liveStart').addEventListener('click', async () => {
   $('liveStart').disabled = true; liveSay('Asking for the camera…');
+  // Sound and speech must first be switched on by a tap.
+  try { tones ??= new (window.AudioContext ?? window.webkitAudioContext)(); tones.resume(); if (ownVoice) ownVoice.speak(''); } catch { tones = null; }
   let stream = null;
   try {
     if (!navigator.mediaDevices?.getUserMedia || !HTMLVideoElement.prototype.requestVideoFrameCallback) throw new DOMException('', 'NotAllowedError');
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: $('liveCamera').value }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
     const video = $('liveVideo'); video.srcObject = stream; await video.play();
-    $('livePanel').hidden = false; $('files').disabled = true;
+    $('livePanel').hidden = false; $('files').disabled = true; phase = frameNow = null; showSignal();
     liveSay('Loading the tracker. The first time takes a little while…');
     const view = $('view').value, hand = $('hand').value;
     let session = null; cancelled = false;
     live = { stop() { session?.stop(); stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; } };
     const mine = live, watch = watchFraming(hand);
     stream.getVideoTracks()[0].addEventListener('ended', () => { if (live === mine) endLive('The camera stopped.'); });
-    session = await startLive({ video, hand, withBall: view === 'side', onStatus: (text) => { liveSay(text); $('liveSkeleton').width = 1; }, // clears the last skeleton, which would freeze while a shot is read
-      onPose: (lm, W, H) => { const c = $('liveSkeleton'); c.width = W; c.height = H; if (lm) skeleton(c, lm, 1, hand); watch(lm, H); },
-      onShot: (shot) => liveShot(shot, view, hand), onError: (err) => { console.error(err); endLive(err.message); } });
+    session = await startLive({ video, hand, withBall: view === 'side', onPhase: (p) => { setPhase(p); $('liveSkeleton').width = 1; }, // clears the last skeleton, which would freeze while a shot is read
+      onSkip: (missed) => liveSay(missed ? 'I missed part of that shot, so it was not counted. Wait for Shoot before the next one.' : 'That did not look like a full shot, so it was skipped.'),
+      onPose: (lm, W, H, fresh) => { const c = $('liveSkeleton'); c.width = W; c.height = H; if (lm && fresh) skeleton(c, lm, 1, hand); watch(lm, H); },
+      onShot: (shot) => liveShot(shot, view, hand), finishShot: finishLiveShot, onError: (err) => { console.error(err); endLive(err.message); } });
     if (live !== mine) { session.stop(); return; } // stopped while loading
-    liveSay('Ready. Shoot when you like.');
+    liveSay(''); setPhase('shoot');
   } catch (err) {
     stream?.getTracks().forEach((t) => t.stop());
     if (err.message === 'stopped') return;
@@ -578,15 +581,14 @@ $('liveStart').addEventListener('click', async () => {
   }
 });
 // Says what to change until the whole body is in view, so shots are not wasted.
-const FRAMING = { nobody: 'I cannot see you yet.', feet: 'Feet out of view. Step back, or move the camera back.', far: 'You look small. Come closer.', headroom: 'Not enough space above you. Tilt the camera up or step back.', ok: 'Whole body in view. Shoot when you like.' };
+const FRAMING = { nobody: 'I cannot see you yet.', feet: 'Feet out of view. Step back, or move the camera back.', far: 'You look small. Come closer.', headroom: 'Not enough space above you. Tilt the camera up or step back.', ok: 'Whole body in view.' };
 function watchFraming(hand) {
   const recent = []; let shown = null, spokenAt = 0, wasOk = false;
   return (lm, height) => {
     recent.push(framing(lm, height, hand)); if (recent.length > 7) recent.shift();
     const now = recent[recent.length - 1];
     if (now === shown || recent.filter((c) => c === now).length < 5) return; // ignore flickers
-    shown = now;
-    $('liveSeen').textContent = FRAMING[now]; $('liveSeen').className = now === 'ok' ? 'ok' : '';
+    shown = frameNow = now; showSignal();
     // Aloud only while setting up. Later, walking off to fetch the ball is not a problem.
     if (!wasOk && (now === 'ok' || Date.now() - spokenAt > 4000) && $('liveVoice').checked) { speak(FRAMING[now]); spokenAt = Date.now(); }
     wasOk ||= now === 'ok';
@@ -599,39 +601,80 @@ function endLive(text) {
 $('liveStop').addEventListener('click', () => endLive(recentLive.length ? 'Stopped. Mark each shot below as a make or miss, then save it.' : 'Stopped.'));
 document.addEventListener('visibilitychange', () => { if (document.hidden && live) endLive('Live mode stopped because the page was hidden.'); });
 
-for (const v of ['side', 'front']) for (const d of METRICS[v]) if (!d.rough && !$('liveMeasure').querySelector(`[value="${d.key}"]`)) $('liveMeasure').append(h('option', { value: d.key }, d.label));
+for (const v of ['side', 'front']) for (const d of METRICS[v]) if (!d.rough && d.key !== 'followHold' && !$('liveMeasure').querySelector(`[value="${d.key}"]`)) $('liveMeasure').append(h('option', { value: d.key }, d.label));
 
-async function liveShot({ source, release, data, detectBall }, view, hand) {
-  let ball = null;
+// As soon as the body is tracked: show the number, unless it is the one that needs the ball.
+function liveShot(shot, view, hand) {
+  shot.n = ++liveCount; shot.view = view; shot.hand = hand;
+  shot.cfg = { ...Object.fromEntries([...SETTINGS, 'session'].map((k) => [k, $(k).value])), view, hand };
+  const body = measure(shot.data.frames, shot.release, hand, view);
+  if (view === 'side' && $('liveMeasure').value === 'releaseAngle') {
+    $('liveValue').textContent = ''; $('liveSpeed').textContent = ''; $('liveNote').textContent = `Shot ${shot.n}: following the ball…`;
+  } else shot.said = callOut(shot, body);
+}
+
+// Then follow the ball and make the card. Stopping early keeps the shot, without its ball angle.
+async function finishLiveShot(shot, detectBall) {
+  const { source, data, n, view, hand, cfg } = shot;
+  let ball = null, { release } = shot;
   if (detectBall) {
     try { ball = await trackBall(source, data, release, hand, () => {}, detectBall); }
-    catch (err) { if (!live) throw err; console.error(err); }
+    catch (err) { if (err.message !== 'stopped') console.error(err); }
     release = settleRelease(data.frames, release, ball);
   }
-  const cfg = { ...Object.fromEntries([...SETTINGS, 'session'].map((k) => [k, $(k).value])), view, hand }, n = ++liveCount;
   const card = await shotCard({ name: `Live shot ${n}`, lastModified: Date.now() }, source, data, release, cfg, 0, 1, ball);
   $('results').prepend(card);
   recentLive.push({ source, release });
   if (recentLive.length > 20) { const old = recentLive.shift(); old.source.forget(old.release); } // older shots keep one picture
   const got = measure(data.frames, release, hand, view);
   if (view === 'side') got.metrics.releaseAngle = ball?.angle ?? null;
-  callOut(n, got, view, hand, area(cfg.zone).type);
+  if (n === liveCount && (shot.said === undefined || shot.said !== got.metrics[shot.key])) callOut(shot, got); // the ball moved the release
 }
 
 // Report one number, against the player's own makes. Single shots are noisy, so it only
 // says "different" beyond 2 SD, and never gives an instruction.
-function callOut(n, { metrics, problem }, view, hand, type) {
-  const def = METRICS[view].find((d) => d.key === $('liveMeasure').value) ?? METRICS[view][0], value = metrics[def.key];
+function callOut(shot, { metrics, problem }) {
+  const { n, view, hand } = shot, type = area(shot.cfg.zone).type, first = shot.said === undefined;
+  const def = METRICS[view].find((d) => d.key === (shot.key ?? $('liveMeasure').value)) ?? METRICS[view][0], value = metrics[def.key];
+  shot.key = def.key;
   const makes = store.shots.filter((s) => s.result === 'make' && s.view === view && s.hand === hand && s.type === type).map((s) => s.metrics[def.key]).filter(Number.isFinite);
   const known = makes.length >= MIN_PER_GROUP, away = known && value != null ? (value - mean(makes)) / sd(makes) : 0;
   const verdict = value == null ? 'not read on this shot' : !known ? '' : Math.abs(away) > 2 ? `${away > 0 ? 'higher' : 'lower'} than your makes` : 'like your makes';
   $('liveValue').textContent = value == null ? '' : fmt(def, value);
   $('liveNote').textContent = `Shot ${n}: ${def.label}${verdict ? `, ${verdict}` : ''}${known ? ` (they average ${fmt(def, mean(makes))})` : ''}`;
-  liveSay(problem ? `Ready. ${trackingAdvice(problem, hand, view)}` : 'Ready for the next shot.');
-  if ($('liveVoice').checked) speak(value == null && problem ? trackingAdvice(problem, hand, view) : value == null ? `${def.label.replace(/ at .*/, '')} not read on this shot.` : `${def.label.replace(/ at .*/, '')}: ${value.toFixed(def.dp) + { '°': ' degrees', ' s': ' seconds', ' torsos': ' torsos', ' sw': ' shoulder widths' }[def.unit]}${verdict ? `, ${verdict}` : ''}.`);
+  if (first) $('liveSpeed').textContent = `Read ${((performance.now() - shot.releasedAt) / 1000).toFixed(1)} seconds after release.`;
+  liveSay(problem ? trackingAdvice(problem, hand, view) : '');
+  if (first && $('liveVoice').checked) speak(value == null && problem ? trackingAdvice(problem, hand, view) : value == null ? `${def.label.replace(/ at .*/, '')} not read on this shot.` : `${def.label.replace(/ at .*/, '')}: ${value.toFixed(def.dp) + { '°': ' degrees', ' s': ' seconds', ' torsos': ' torsos', ' sw': ' shoulder widths' }[def.unit]}${verdict ? `, ${verdict}` : ''}.`);
+  return value;
 }
+
+// The big signal, readable from the court. Shots are watched for in every phase.
+const SIGNAL = { shoot: 'Shoot', hold: 'Hold', wait: 'Wait' };
+let phase = null, frameNow = null, tones = null;
+function setPhase(next) {
+  if (phase && phase !== next && next !== 'wait') beep(next === 'shoot' ? [660, 990] : [440]);
+  phase = next; showSignal();
+}
+function showSignal() {
+  const bad = phase === 'shoot' && frameNow && frameNow !== 'ok';
+  $('liveSignal').className = bad ? 'fix' : phase ?? '';
+  $('liveSignal').firstElementChild.textContent = bad ? 'Fix the view' : SIGNAL[phase] ?? 'Starting';
+  $('liveSignal').lastElementChild.textContent = bad ? FRAMING[frameNow] : { shoot: frameNow ? FRAMING.ok : 'Looking for you…', hold: 'Shot seen. Keep your arm up.', wait: 'Reading your shot.' }[phase] ?? '';
+}
+function beep(notes) {
+  if (!tones || !$('liveSound').checked) return;
+  notes.forEach((hz, i) => {
+    const o = tones.createOscillator(), g = tones.createGain(), t = tones.currentTime + i * 0.12;
+    o.frequency.value = hz; g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    o.connect(g).connect(tones.destination); o.start(t); o.stop(t + 0.17);
+  });
+}
+
 let voice = null;
+// Outside Claude, fall back to the phone's or laptop's own voice.
+const ownVoice = !window.claude && window.speechSynthesis && { async speak(text) { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = 'en'; speechSynthesis.speak(u); } };
 if (window.claude) window.claude.use('tts').then((t) => { voice = t; $('voiceRow').hidden = !t; }, () => {});
+else if (ownVoice) { voice = ownVoice; $('voiceRow').hidden = false; }
 function speak(text) { voice?.speak(text, { language: 'en' }).catch((err) => { if (err?.code === 'not_granted') { voice = null; $('voiceRow').hidden = true; } }); }
 
 // ---------- shots tab ----------

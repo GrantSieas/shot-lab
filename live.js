@@ -1,81 +1,125 @@
 // Live mode: keep the last few seconds of camera frames, watch for a raised shooting arm,
-// then measure every kept frame of that shot, exactly as for an uploaded clip.
+// then track every kept frame of that shot. The body numbers go out as soon as they are
+// known. The ball is followed in a second worker meanwhile, and the camera is watched
+// throughout, so a shot taken during the reading is caught up on rather than lost.
 import { angle, smooth, findShots } from './analysis.js';
 
-const MAX_SIDE = 720, KEEP = 3.2, BEFORE = 1.5, AFTER = 1.2, MAX_CANVASES = 190; // about 220 MB at most
+const MAX_SIDE = 720, KEEP = 3.5, MAX_CANVASES = 200; // about 230 MB at most
+const BEFORE = 1.35, AFTER = 0.6; // seconds around the raised arm that the measures need
+const LOOK_EVERY = 0.1; // between shots, ten looks a second are enough and spare the battery
+const TOO_FAR = 2.2; // seconds behind the camera beyond which the next shot could not be read whole
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function startLive({ video, hand, withBall, onPose, onStatus, onShot, onError }) {
-  const j = hand === 'left' ? { s: 11, e: 13, w: 15 } : { s: 12, e: 14, w: 16 };
+function tracker() {
   const worker = new Worker(new URL('./tracker-worker.js', import.meta.url));
-  const waiting = new Map(); let serial = 0, stopped = false;
+  const waiting = new Map(); let serial = 0;
   const failAll = (err) => { for (const w of waiting.values()) w.reject(err); waiting.clear(); };
   worker.onmessage = ({ data }) => { const w = waiting.get(data.id); waiting.delete(data.id); if (w) data.error ? w.reject(new Error(data.error)) : w.resolve(data.result); };
   worker.onerror = (e) => failAll(new Error(e.message || 'Live tracking could not start in this browser.'));
   const ask = (job, extra = {}, transfer = []) => new Promise((resolve, reject) => { waiting.set(++serial, { resolve, reject }); worker.postMessage({ id: serial, job, ...extra }, transfer); });
-  const askImage = async (job, canvas) => { const image = await createImageBitmap(canvas); return ask(job, { image }, [image]); };
-  const stop = () => { if (stopped) return; stopped = true; worker.terminate(); failAll(new Error('stopped')); ring = []; pool = []; };
+  return { ask, async see(job, canvas) { const image = await createImageBitmap(canvas); return ask(job, { image }, [image]); },
+    end() { worker.terminate(); failAll(new Error('stopped')); } };
+}
 
-  let ring = [], pool = [], made = 0, busy = false, armed = false, raisedAt = null, lastT = -1, seen = 0;
-  const free = (frames) => { for (const f of frames) if (f.c) pool.push(f.c); };
-  try { await ask('start', { withBall }); } catch (err) { stop(); throw err; }
+// onPhase('shoot' | 'hold' | 'wait'), onShot(shot) with the body tracked,
+// then finishShot(shot) with a ball finder, one shot at a time.
+export async function startLive({ video, hand, withBall, onPose, onPhase, onSkip, onShot, finishShot, onError }) {
+  const j = hand === 'left' ? { s: 11, e: 13, w: 15 } : { s: 12, e: 14, w: 16 };
+  const body = tracker(), balls = withBall ? tracker() : null;
+  let ring = [], pool = [], made = 0, stopped = false, armed = false, lastT = -1, lastLook = -1, readingFrom = null, seen = 0, wake = null;
+  let finishing = Promise.resolve();
+  const free = (frames) => { if (!stopped) for (const f of frames) pool.push(f.c); };
+  const stop = () => { if (stopped) return; stopped = true; body.end(); balls?.end(); ring = []; pool = []; wake?.(); };
+  const fail = (err) => { if (!stopped) { stop(); onError(err); } };
+  try { await Promise.all([body.ask('start', { model: 'pose' }), balls?.ask('start', { model: 'ball' })]); } catch (err) { stop(); throw err; }
 
   const scale = Math.min(1, MAX_SIDE / Math.max(video.videoWidth, video.videoHeight));
   const W = Math.round(video.videoWidth * scale), H = Math.round(video.videoHeight * scale);
+  const spare = () => ring.length && (readingFrom === null || ring[0].t < readingFrom); // not needed by the shot being read
 
   function capture(now, m) {
     if (stopped) return;
     video.requestVideoFrameCallback(capture);
     if (++seen < 5) return; // timestamps settle over the first frames
     const t = m.captureTime != null ? m.captureTime / 1000 : m.mediaTime > 0 ? m.mediaTime : now / 1000;
-    if (t < lastT) { free(ring); ring = []; raisedAt = null; } else if (t - lastT < 0.02) return; // about 30 a second is enough
+    if (t < lastT) { free(ring); ring = []; lastLook = -1; } else if (t - lastT < 0.02) return; // about 30 a second is enough
     lastT = t;
-    while (ring.length && ring[0].t < t - KEEP) free([ring.shift()]);
+    while (spare() && ring[0].t < t - KEEP) free([ring.shift()]);
     let c = pool.pop();
-    if (!c) { if (made >= MAX_CANVASES) return; made++; c = document.createElement('canvas'); c.width = W; c.height = H; }
+    if (!c && made < MAX_CANVASES) { made++; c = document.createElement('canvas'); c.width = W; c.height = H; }
+    if (!c && spare()) c = ring.shift().c; // full: reuse the oldest frame
+    if (!c) return;
     c.getContext('2d').drawImage(video, 0, 0, W, H);
-    ring.push({ t, c });
-    if (!busy) scan(ring[ring.length - 1]);
+    ring.push({ t, c, at: performance.now() });
+    wake?.();
   }
 
-  async function scan(frame) {
-    busy = true;
+  // The next frame at or after time t, waiting for the camera if need be.
+  async function next(t) {
+    for (;;) {
+      if (stopped) throw new Error('stopped');
+      const f = ring.find((g) => g.t >= t);
+      if (f) return f;
+      if (lastT < t - KEEP) return null; // the camera clock restarted
+      await new Promise((r) => { wake = r; }); wake = null;
+    }
+  }
+
+  async function watch() {
     try {
-      const lm = await askImage('pose', frame.c);
-      if (stopped) return;
-      onPose(lm, W, H);
-      if (lm) {
+      for (;;) {
+        const f = await next(lastLook < 0 ? 0 : lastLook + LOOK_EVERY);
+        if (!f) { lastLook = -1; continue; }
+        lastLook = f.t;
+        const lm = await body.see('pose', f.c);
+        if (stopped) return;
+        onPose(lm, W, H, lastT - f.t < 0.4);
+        if (!lm) continue;
         const up = lm[j.w].y < lm[0].y && lm[j.w].v > 0.3;
         if (!up) armed = true;
-        else if (armed && raisedAt === null && angle(lm[j.s], lm[j.e], lm[j.w]) > 130) { raisedAt = frame.t; armed = false; onStatus('Shot seen. Hold your finish…'); }
+        else if (armed && angle(lm[j.s], lm[j.e], lm[j.w]) > 130) { armed = false; await read(f); }
       }
-      if (raisedAt !== null && frame.t >= raisedAt + AFTER) await read();
-    } catch (err) { if (!stopped) { stop(); onError(err); } }
-    busy = false;
+    } catch (err) { fail(err); }
   }
 
-  async function read() {
-    const from = raisedAt - BEFORE, to = raisedAt + AFTER;
-    raisedAt = null;
-    const kept = ring.filter((f) => f.t >= from && f.t <= to);
-    free(ring.filter((f) => f.t < from));
-    ring = ring.filter((f) => f.t > to);
-    onStatus('Reading your shot…');
-    await ask('reset');
-    const frames = [];
-    for (const f of kept) frames.push({ t: f.t, lm: await askImage('pose', f.c) });
-    const smoothed = smooth(frames), shot = findShots(smoothed, hand).at(-1);
-    if (shot) {
-      const gaps = kept.slice(1).map((f, i) => f.t - kept[i].t).sort((a, b) => a - b);
-      const source = stills(kept.map((f) => f.c), W, H);
-      await onShot({ source, release: shot.release, data: { frames: smoothed, times: kept.map((_, i) => i), fps: Math.round(10 / gaps[gaps.length >> 1]) / 10 },
-        detectBall: withBall ? (canvas) => askImage('ball', canvas) : null });
+  async function read(raised) {
+    const to = raised.t + AFTER, frames = [], kept = [];
+    readingFrom = raised.t - BEFORE;
+    onPhase('hold');
+    await body.ask('reset');
+    for (let t = readingFrom, waiting = false; ;) {
+      const f = await next(t);
+      if (!f || f.t > to) break;
+      if (!waiting && lastT >= to) { waiting = true; onPhase('wait'); }
+      ring.splice(ring.indexOf(f), 1);
+      kept.push(f);
+      frames.push({ t: f.t, lm: await body.see('pose', f.c) });
+      if (lastT < f.t) break;
+      t = readingFrom = f.t + 1e-6;
+    }
+    lastLook = Math.max(lastLook, to - LOOK_EVERY); readingFrom = null;
+    await body.ask('reset');
+    // A slow device drops what it saw meanwhile and is ready at once, rather than chasing it.
+    if (lastT - lastLook > TOO_FAR) { free(ring); ring = []; lastLook = lastT; armed = false; }
+    // Frames dropped while busy would give a confident but wrong number, so say it was missed.
+    const holes = kept.some((f, i) => f.t - (i ? kept[i - 1].t : raised.t - BEFORE) > 0.2);
+    const smoothed = smooth(frames), found = holes ? null : findShots(smoothed, hand).at(-1);
+    if (!found) { free(kept); onSkip(holes); onPhase('shoot'); return; }
+    const gaps = kept.slice(1).map((f, i) => f.t - kept[i].t).sort((a, b) => a - b);
+    const source = stills(kept.map((f) => f.c), W, H);
+    const shot = { source, release: found.release, releasedAt: kept[found.release].at,
+      data: { frames: smoothed, times: kept.map((_, i) => i), fps: Math.round(10 / gaps[gaps.length >> 1]) / 10 } };
+    onShot(shot);
+    onPhase('shoot');
+    finishing = finishing.then(async () => {
+      await finishShot(shot, balls ? (canvas) => balls.see('ball', canvas) : null);
       await source.pack(frames.map((f) => Math.abs(f.t - frames[shot.release].t) <= 1.3));
-    } else onStatus('That did not look like a full shot, so it was skipped.');
-    free(kept);
-    await ask('reset');
+      free(kept);
+    }).catch(fail);
   }
+
   video.requestVideoFrameCallback(capture);
+  watch();
   return { stop };
 }
 
