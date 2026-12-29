@@ -1,0 +1,1033 @@
+import { METRICS, smooth, activeWindows, findShots, measure, compare, unusual, wilson, mean, sd,
+  detectableD, angle, fitFlight, framing, MIN_PER_GROUP,
+  MIN_AREA, areaStats, conditionEffect, missPattern } from './analysis.js';
+import { AREAS, area, courtSvg } from './court.js';
+import { startLive } from './live.js';
+import { formAdvice, SOURCES, TYPICAL } from './evidence.js';
+
+const $ = (id) => document.getElementById(id);
+
+// Tiny DOM helper. Strings become text nodes, never markup.
+function h(tag, attrs = {}, ...kids) {
+  const svg = ['svg', 'circle', 'line', 'rect', 'text', 'title', 'path', 'g'].includes(tag);
+  const el = svg ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) el.setAttribute(k, v === true ? '' : v);
+  }
+  el.append(...kids.flat().filter((c) => c != null && c !== false));
+  return el;
+}
+
+const TYPE = { ft: 'Free throw', mid: 'Two-pointer', three: 'Three' };
+const AREA_NAMES = Object.fromEntries(AREAS.map((a) => [a.id, a.label]));
+const fmt = (def, v) => v == null || !Number.isFinite(v) ? '–' : v.toFixed(def.dp) + def.unit;
+
+// ---------- storage: private per-person database, else this browser ----------
+const store = { shots: [], logs: [], focus: null, save: null, remove: null };
+// Saved documents are filmed shots, quick logs (many shots each) and the thing you are working on.
+let raw = [], pending = {}, pendingKey = null;
+function take(docs) {
+  raw = docs;
+  const all = [...new Map([...docs, ...Object.values(pending)].map((d) => [d.id, d])).values()]; // unsent taps win
+  store.focus = all.find((d) => d.kind === 'focus') ?? null;
+  store.logs = all.filter((d) => d.kind === 'log' && d.entries.length);
+  store.shots = [...all.filter((d) => !d.kind).map((s) => (s.zone || s.type !== 'ft' ? s : { ...s, zone: 'ft' })), ...store.logs.flatMap(unpackLog)];
+}
+
+// One quick-log entry is a shot, or a set when it has n attempts and m makes.
+function unpackLog(log) {
+  return log.entries.flatMap((e, i) => Array.from({ length: e.n ?? 1 }, (_, k) => ({
+    id: `${log.id}:${i}:${k}`, quick: true, set: e.n != null, session: log.session, order: e.t + k / 1000, clip: 'Quick log', view: '', hand: e.h,
+    type: area(e.z).type, zone: e.z, fatigue: e.f, pressure: e.p, result: (e.n == null ? e.r : k < e.m) ? 'make' : 'miss', missDir: e.d ?? '', metrics: {} })));
+}
+
+// Taps are kept on this device first, then sent. Signal at a court can be poor.
+function keepPending() {
+  try { if (pendingKey) localStorage.setItem(pendingKey, JSON.stringify(pending)); } catch { /* still held in memory */ }
+}
+let sending = false, retry = null;
+async function sendPending() {
+  if (sending) return;
+  sending = true; clearTimeout(retry);
+  try {
+    await ready;
+    for (let ids; (ids = Object.keys(pending)).length;) {
+      const doc = pending[ids[0]];
+      await Promise.race([store.save(doc), wait(10000).then(() => { throw new Error('timed out'); })]);
+      if (pending[doc.id] === doc) delete pending[doc.id]; // otherwise another tap came in meanwhile
+      raw = [...raw.filter((d) => d.id !== doc.id), doc];
+      keepPending();
+    }
+    logStatus('Saved.');
+  } catch {
+    logStatus('Not synced yet. Your shots are kept on this device and will be sent when the connection returns.');
+    retry = setTimeout(sendPending, 15000);
+  }
+  sending = false;
+}
+window.addEventListener('online', sendPending);
+const LOCAL_KEY = 'shotlab.shots';
+
+function useLocal(note) {
+  let docs = [];
+  try { docs = JSON.parse(localStorage.getItem(LOCAL_KEY) || '[]'); } catch { /* start empty */ }
+  const change = (next) => {
+    try { localStorage.setItem(LOCAL_KEY, JSON.stringify(next)); }
+    catch { throw new Error('This browser is blocking storage.'); }
+    docs = next; take(docs); refresh();
+  };
+  take(docs);
+  store.save = async (s) => change([...docs.filter((x) => x.id !== s.id), s]);
+  store.remove = async (id) => change(docs.filter((x) => x.id !== id));
+  $('storeStatus').textContent = note;
+  refresh();
+}
+
+const ready = (async () => {
+  await null; // let the rest of this module initialise first
+  try {
+    const db = window.claude && await window.claude.use('db');
+    const user = window.claude && await window.claude.use('user');
+    const uid = user && await user.id();
+    if (!db || !uid) throw new Error('no db');
+    const col = db.collection('data/users/' + uid);
+    pendingKey = 'shotlab.pending.' + uid;
+    try { pending = { ...JSON.parse(localStorage.getItem(pendingKey) || '{}'), ...pending }; } catch { /* nothing waiting */ }
+    if (Object.keys(pending).length) { take(raw); setTimeout(sendPending); }
+    store.save = (s) => col.doc(s.id).set(s);
+    store.remove = (id) => col.doc(id).delete();
+    col.onSnapshot((snap) => {
+      take(snap.docs.map((d) => d.data()));
+      $('storeStatus').textContent = 'Shots are saved privately to your account and follow you across devices.';
+      refresh();
+    }, () => { $('storeStatus').textContent = 'Could not load your saved shots. Check your connection and reload.'; });
+  } catch {
+    useLocal('Shots are saved in this browser only. Export a CSV to back them up.');
+  }
+})();
+
+// ---------- pose and ball models ----------
+const lib = (p) => new URL('./vendor/' + p, import.meta.url).href;
+const wasm = () => ({ wasmLoaderPath: lib('vision_wasm_internal.js'), wasmBinaryPath: lib('vision_wasm_internal.wasm') });
+const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+let landmarkerPromise = null, ballPromise = null;
+let stamp = 0;
+
+function loadModel() {
+  landmarkerPromise ??= (async () => {
+    const probe = document.createElement('canvas');
+    if (!probe.getContext('webgl2') && !probe.getContext('webgl')) throw new Error('This browser has WebGL graphics turned off, which body tracking needs. On an iPhone, Lockdown Mode does this.');
+    // The pose library tries to send usage logs to Google. Refuse them.
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => String(input?.url ?? input).includes('odml.pa.googleapis.com')
+      ? Promise.reject(new Error('usage logging disabled')) : realFetch(input, init);
+    const { PoseLandmarker } = await import('./vendor/vision_bundle.mjs');
+    const { default: encoded } = await import('./vendor/pose_model.js');
+    return PoseLandmarker.createFromOptions(wasm(),
+      { baseOptions: { modelAssetBuffer: decode(encoded), delegate: 'CPU' }, runningMode: 'VIDEO', numPoses: 1 });
+  })();
+  landmarkerPromise.catch(() => { landmarkerPromise = null; });
+  return landmarkerPromise;
+}
+
+// Call after loadModel(), which blocks the library's usage logging.
+function loadBallModel() {
+  ballPromise ??= (async () => {
+    const { ObjectDetector } = await import('./vendor/vision_bundle.mjs');
+    const { default: encoded } = await import('./vendor/ball_model.js');
+    return ObjectDetector.createFromOptions(wasm(), {
+      baseOptions: { modelAssetBuffer: decode(encoded), delegate: 'CPU' }, runningMode: 'IMAGE',
+      scoreThreshold: 0.3, maxResults: 4, categoryAllowlist: ['sports ball'] });
+  })();
+  ballPromise.catch(() => { ballPromise = null; });
+  return ballPromise;
+}
+
+// ---------- video processing ----------
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function once(el, ok, ms = 8000) {
+  return new Promise((resolve, reject) => {
+    const done = (fn, arg) => { clearTimeout(timer); el.removeEventListener(ok, good); el.removeEventListener('error', bad); fn(arg); };
+    const good = () => done(resolve);
+    const bad = () => done(reject, new Error('This browser cannot play that video. For iPhone clips on a laptop, upload from the iPhone instead, or set Settings > Camera > Formats to Most Compatible before filming.'));
+    const timer = setTimeout(() => done(reject, new Error('The video stopped responding. On a phone, turn off Low Power Mode and keep this page open.')), ms);
+    el.addEventListener(ok, good); el.addEventListener('error', bad);
+  });
+}
+async function openVideo(file) {
+  const v = h('video', { muted: true, playsinline: true, preload: 'auto' });
+  v.muted = true;
+  const meta = once(v, 'loadedmetadata', 20000);
+  v.src = URL.createObjectURL(file);
+  v.load();
+  await meta;
+  const fps = await playAndTime(v);
+  if (v.readyState < 2) await once(v, 'loadeddata', 20000);
+  return { video: v, fps };
+}
+
+// Plays the first moments to wake the decoder (phones need this) and to read the
+// real frame rate from the gaps between frames.
+async function playAndTime(v) {
+  const stamps = [];
+  try {
+    v.playbackRate = 0.5;
+    await v.play();
+    if (v.requestVideoFrameCallback) {
+      await Promise.race([wait(1500), new Promise((resolve) => {
+        const tick = (_, m) => { stamps.push(m.mediaTime); stamps.length < 16 ? v.requestVideoFrameCallback(tick) : resolve(); };
+        v.requestVideoFrameCallback(tick);
+      })]);
+    }
+  } catch { /* autoplay refused: seeking usually still works */ }
+  v.pause();
+  v.playbackRate = 1;
+  const gaps = stamps.slice(1).map((t, i) => t - stamps[i]).filter((g) => g > 0.002).sort((a, b) => a - b);
+  if (gaps.length < 4) return null;
+  const rate = 1 / gaps[Math.floor(gaps.length / 4)]; // lower quartile: skipped frames only lengthen gaps
+  return [24, 25, 30, 50, 60, 120, 240].find((r) => Math.abs(rate - r) / r < 0.06) ?? Math.round(rate);
+}
+
+// Move to time `t` and wait until that frame is really the one on show. Safari can
+// fire "seeked" while still displaying the previous frame. Returns the frame's own
+// timestamp, or null if the browser could not confirm it.
+async function seek(v, t, tolerance = 0.05) {
+  if (v.stills) { await v.at(t); return t; } // a live shot: `t` is a frame number
+  if (Math.abs(v.currentTime - t) < 1e-4 && v.shown != null) return v.shown;
+  let shown = null, handle, stop = false;
+  const confirmed = v.requestVideoFrameCallback && new Promise((resolve) => {
+    const tick = (_, m) => {
+      if (stop) return;
+      if (Math.abs(m.mediaTime - t) <= tolerance) { shown = m.mediaTime; resolve(); }
+      else handle = v.requestVideoFrameCallback(tick);
+    };
+    handle = v.requestVideoFrameCallback(tick);
+  });
+  const done = once(v, 'seeked');
+  v.currentTime = t;
+  await done;
+  if (confirmed) { await Promise.race([confirmed, wait(250)]); stop = true; if (shown === null) v.cancelVideoFrameCallback(handle); }
+  v.shown = shown;
+  return shown;
+}
+
+// Cards from one file share its video element (phones allow few decoders), so take turns.
+function takeTurn(v, job) {
+  v.turn = (v.turn ?? Promise.resolve()).then(job, job);
+  return v.turn;
+}
+
+let cancelled = false;
+const MAX_MINUTES = 10, FULL_PASS_UNDER = 6, SCAN_STEP = 0.1;
+const work = document.createElement('canvas');
+
+// The tracker can be sure of a joint that is outside the picture. Cap those below "clear".
+const seenAs = (p) => Math.min(p.visibility ?? 1, p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1 ? 0.4 : 1);
+
+async function track(video, sourceFps, slow, hand, onProgress) {
+  const model = await loadModel();
+  const W = video.videoWidth, H = video.videoHeight, duration = video.duration;
+  if (!Number.isFinite(duration) || duration < 0.3) throw new Error('That video is too short to analyse.');
+  if (duration > MAX_MINUTES * 60) throw new Error(`That video is too long. Trim it to ${MAX_MINUTES} minutes or less.`);
+  const fps = Math.min(sourceFps ?? 30, 60 * slow); // 60 real frames per second is plenty
+  // Shrinking first keeps 4K clips within a phone's memory, and also settles rotation and HDR.
+  const scale = Math.min(1, 1280 / Math.max(W, H));
+  work.width = Math.round(W * scale); work.height = Math.round(H * scale);
+  const ctx = work.getContext('2d');
+  let looked = 0, confirmed = 0, lastPause = performance.now();
+
+  async function look(vt, tolerance) {
+    if (cancelled) throw new Error('Cancelled.');
+    const shown = await seek(video, vt, tolerance);
+    looked++; if (shown !== null) confirmed++;
+    ctx.drawImage(video, 0, 0, work.width, work.height);
+    stamp += 33;
+    const lm = model.detectForVideo(work, stamp).landmarks?.[0];
+    if (performance.now() - lastPause > 100) { await wait(0); lastPause = performance.now(); }
+    return { shown, lm: lm ? lm.map((p) => ({ x: p.x * W, y: p.y * H, v: seenAs(p) })) : null };
+  }
+
+  // Long video: find where the arm goes up first, then analyse only those stretches.
+  let windows = [[0, duration]], scan = null;
+  if (duration > FULL_PASS_UNDER * slow) {
+    scan = [];
+    const step = SCAN_STEP * slow, total = Math.floor(duration / step);
+    for (let i = 0; i < total; i++) {
+      const vt = (i + 0.5) * step;
+      scan.push({ t: vt / slow, lm: (await look(vt, 1.5 / fps)).lm });
+      onProgress('Finding shots', i / total);
+    }
+    windows = activeWindows(scan, hand, duration / slow).map(([a, b]) => [a * slow, b * slow]);
+  }
+
+  const frames = [], times = [];
+  const amount = windows.reduce((s, [a, b]) => s + b - a, 0);
+  let before = 0;
+  for (const [a, b] of windows) {
+    if (scan) { // a blank frame makes the tracker forget where the player was in the last stretch
+      ctx.fillRect(0, 0, work.width, work.height);
+      stamp += 33;
+      model.detectForVideo(work, stamp);
+    }
+    for (let i = Math.ceil(a * fps); (i + 0.5) / fps < b; i++) {
+      const vt = (i + 0.5) / fps; // mid-frame, so each seek lands on a predictable frame
+      const { shown, lm } = await look(vt, 1.5 / fps);
+      const t = (shown ?? i / fps) / slow;
+      onProgress('Measuring', (before + vt - a) / amount);
+      if (frames.length && t <= frames[frames.length - 1].t + 1e-4) continue; // same frame twice
+      frames.push({ t, lm }); times.push(vt);
+    }
+    before += b - a;
+  }
+  const sample = scan ?? frames;
+  return {
+    frames: smooth(frames), times, fps: Math.round(fps / slow * 10) / 10,
+    seen: sample.filter((f) => f.lm).length / Math.max(1, sample.length),
+    confirmed: video.requestVideoFrameCallback ? confirmed / Math.max(1, looked) : 0,
+  };
+}
+
+// Follow the ball for the first third of a second of flight, zoomed in around the
+// shooting hand because the ball is only a few pixels wide in the full picture.
+const BALL_VIEW = 640, BALL_LOOKS = 14;
+const boxes = async (canvas) => (await loadBallModel()).detect(canvas).detections.map(({ boundingBox: b, categories: [c] }) => ({ x: b.originX, y: b.originY, w: b.width, h: b.height, p: c.score }));
+async function trackBall(video, { frames, times }, release, hand, onProgress, find = boxes) {
+  const lm = frames[release].lm, wrist = lm[hand === 'left' ? 15 : 16], ys = lm.map((p) => p.y);
+  const side = (Math.max(...ys) - Math.min(...ys)) * 1.4, left = wrist.x - side / 2, top = wrist.y - side * 0.62, k = side / BALL_VIEW;
+  const near = frames.map((_, i) => i).filter((i) => frames[i].t > frames[release].t - 0.1 && frames[i].t < frames[release].t + 0.36);
+  const every = Math.ceil(near.length / BALL_LOOKS), picks = near.filter((_, n) => n % every === 0), samples = [];
+  work.width = work.height = BALL_VIEW;
+  const ctx = work.getContext('2d');
+  for (const [n, i] of picks.entries()) {
+    if (cancelled) throw new Error('Cancelled.');
+    await seek(video, times[i]);
+    ctx.fillRect(0, 0, BALL_VIEW, BALL_VIEW);
+    ctx.drawImage(video.image ?? video, left, top, side, side, 0, 0, BALL_VIEW, BALL_VIEW);
+    samples.push({ t: frames[i].t, hits: (await find(work)).map((b) => ({
+      x: left + (b.x + b.w / 2) * k, y: top + (b.y + b.h / 2) * k, w: (b.w + b.h) / 2 * k, p: b.p })) });
+    onProgress((n + 1) / picks.length);
+    await wait(0);
+  }
+  return fitFlight(samples, frames, hand);
+}
+
+const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]];
+
+function draw(canvas, video, frame, hand, ball) {
+  const ctx = canvas.getContext('2d');
+  const k = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight)); // phones limit total canvas memory
+  canvas.width = Math.round(video.videoWidth * k); canvas.height = Math.round(video.videoHeight * k);
+  if (video.stills && !video.image) return;
+  ctx.drawImage(video.image ?? video, 0, 0, canvas.width, canvas.height);
+  if (ball) {
+    ctx.strokeStyle = '#ffd400'; ctx.lineWidth = Math.max(1.5, canvas.height / 360);
+    for (const p of ball.points) { ctx.beginPath(); ctx.arc(p.x * k, p.y * k, p.w * k / 2, 0, 7); ctx.stroke(); }
+  }
+  if (frame?.lm) skeleton(canvas, frame.lm, k, hand);
+}
+
+function skeleton(canvas, points, k, hand) {
+  const ctx = canvas.getContext('2d');
+  const lm = points.map((p) => ({ x: p.x * k, y: p.y * k, v: p.v })), u = Math.max(2, canvas.height / 220);
+  ctx.lineWidth = u; ctx.strokeStyle = '#ffffff'; ctx.fillStyle = '#ffd400';
+  for (const [a, b] of BONES) {
+    ctx.globalAlpha = Math.min(lm[a].v, lm[b].v) > 0.5 ? 0.9 : 0.3;
+    ctx.beginPath(); ctx.moveTo(lm[a].x, lm[a].y); ctx.lineTo(lm[b].x, lm[b].y); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  const arm = hand === 'left' ? [11, 13, 15] : [12, 14, 16];
+  for (const i of [...arm, 23, 24, 25, 26, 27, 28]) { ctx.beginPath(); ctx.arc(lm[i].x, lm[i].y, u * 1.4, 0, 7); ctx.fill(); }
+  const elbow = angle(lm[arm[0]], lm[arm[1]], lm[arm[2]]);
+  ctx.font = `600 ${u * 8}px system-ui, sans-serif`; ctx.lineWidth = u * 1.5; ctx.strokeStyle = '#000';
+  const label = `${Math.round(elbow)}°`, x = lm[arm[1]].x + u * 4, y = lm[arm[1]].y;
+  ctx.strokeText(label, x, y); ctx.fillText(label, x, y);
+}
+
+// ---------- analyse tab ----------
+const SETTINGS = ['view', 'hand', 'zone', 'fatigue', 'pressure'];
+$('zone').append(...AREAS.map((a) => h('option', { value: a.id }, a.label)));
+function pickCourt() {
+  $('pickCourt').replaceChildren(courtSvg(h, { selected: $('zone').value,
+    onpick: (id) => { $('zone').value = id; pickCourt(); $('pickCourt').querySelector(`[data-area="${id}"]`).focus({ preventScroll: true }); },
+    look: (a) => ({ lines: a.id === 'ft' ? ['FT'] : [], strength: null, name: a.label }) }));
+}
+$('zone').addEventListener('change', pickCourt);
+try {
+  const saved = JSON.parse(localStorage.getItem('shotlab.prefs') || '{}');
+  for (const k of SETTINGS) if (saved[k]) $(k).value = saved[k];
+} catch { /* defaults are fine */ }
+pickCourt();
+const today = new Date();
+$('session').value = new Date(today - today.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+
+$('cancel').addEventListener('click', () => { cancelled = true; });
+$('files').addEventListener('change', async (e) => {
+  const files = [...e.target.files].sort((a, b) => a.lastModified - b.lastModified);
+  if (!files.length) return;
+  const cfg = Object.fromEntries([...SETTINGS, 'session', 'slow'].map((k) => [k, $(k).value]));
+  try { localStorage.setItem('shotlab.prefs', JSON.stringify(Object.fromEntries(SETTINGS.map((k) => [k, cfg[k]])))); } catch { /* optional */ }
+  cancelled = false;
+  $('files').disabled = true; $('progress').hidden = false; $('message').textContent = '';
+  const problems = [], received = [];
+  for (const [n, file] of files.entries()) {
+    try {
+      const label = files.length > 1 ? `Clip ${n + 1} of ${files.length}: ` : '';
+      $('progressText').textContent = label + 'loading the pose model…';
+      $('bar').value = 0;
+      await loadModel();
+      const { video, fps } = await openVideo(file);
+      received.push(describe(file, video, fps));
+      let stage = '', began = 0;
+      const data = await track(video, fps, Number(cfg.slow), cfg.hand, (name, p) => {
+        const now = performance.now();
+        if (name !== stage) { stage = name; began = now; }
+        const left = (now - began) / 1000 * (1 - p) / p;
+        const eta = now - began > 4000 && p > 0.03 ? (left > 90 ? `, about ${Math.round(left / 60)} min left` : `, about ${Math.max(5, Math.round(left / 5) * 5)} s left`) : '';
+        $('bar').value = p; $('progressText').textContent = `${label}${name}, ${Math.round(p * 100)}%${eta}`;
+      });
+      const found = findShots(data.frames, cfg.hand);
+      const { seen } = data;
+      if (!found.length) {
+        problems.push(seen < 0.5
+          ? `${file.name}: could not see a person in most frames. Check lighting and framing.`
+          : `${file.name}: no shot detected. Check the shooting hand setting, and that your raised wrist stays in frame.`);
+        continue;
+      }
+      if (seen < 0.8) problems.push(`${file.name}: you were only visible to the tracker in ${Math.round(seen * 100)}% of frames, so shots may be missing or wrong. Film closer, so you fill at least half the height of the picture.`);
+      if (data.confirmed < 0.9) problems.push(`${file.name}: this browser could not confirm that every frame was in step, so check that the skeleton sits on your body before trusting the numbers.`);
+      video.cards = found.length;
+      for (const [s, shot] of found.entries()) {
+        let ball = null, { release } = shot;
+        if (cfg.view === 'side') {
+          try {
+            ball = await takeTurn(video, () => trackBall(video, data, release, cfg.hand, (p) => {
+              $('bar').value = (s + p) / found.length; $('progressText').textContent = `${label}Following the ball, shot ${s + 1} of ${found.length}`;
+            }));
+          } catch (err) {
+            if (cancelled) throw err;
+            console.error(err); // the body measures are still good without the ball
+          }
+        }
+        release = settleRelease(data.frames, release, ball);
+        $('results').append(await shotCard(file, video, data, release, cfg, s, found.length, ball));
+      }
+    } catch (err) {
+      if (!cancelled) console.error(err);
+      problems.push(`${file.name}: ${err.message || 'could not be analysed.'}`);
+      if (cancelled) break;
+    }
+  }
+  $('message').replaceChildren(...received, ...problems.map((p) => h('p', { class: 'warn' }, p)));
+  $('files').disabled = false; $('files').value = ''; $('progress').hidden = true;
+});
+
+// The arm-based release repeats better from shot to shot, so the ball only
+// overrules it when the two clearly disagree.
+function settleRelease(frames, release, ball) {
+  const gap = (i) => Math.abs(frames[i].t - ball.t);
+  if (ball && gap(release) > 0.05) frames.forEach((f, i) => { if (f.lm && gap(i) < gap(release)) release = i; });
+  return release;
+}
+
+// What this page actually received, since phones may convert a clip when it is picked.
+function describe(file, video, fps) {
+  const w = video.videoWidth, tall = video.videoHeight, tips = [];
+  if (fps && fps < 50) tips.push('Timing is twice as fine at 60 fps. If you filmed at 60, pick the clip from Files instead of Photos.');
+  if (Math.max(w, tall) < 1000) tips.push('The resolution is low. If you filmed in 1080p, pick the clip from Files instead of Photos.');
+  if (fps >= 100) tips.push('This looks like a Slo-mo clip. Normal video at 60 fps is safer for timing.');
+  return h('p', { class: 'muted' }, `${file.name}: received at ${w}×${tall}, ${fps ? `${fps} fps` : 'frame rate unknown, treated as 30 fps'}. ${tips.join(' ')}`);
+}
+
+// What went wrong with the tracking, and what to do about it.
+function trackingAdvice(problem, hand, view) {
+  if (problem === 'legs') return 'Your legs or feet were out of the picture or hidden, so measures that need them may be blank. Arm measures are fine. Move the camera back until your feet show.';
+  if (problem === 'side') return `Your ${hand} arm was hidden, but your other arm was clear. ${view === 'side' ? `Turn so your ${hand} side faces the camera, or change` : 'Check'} the Shooting hand setting.`;
+  return 'Your shooting arm was hard to see, so arm measures may be blank. Keep your raised hand inside the picture, and try brighter light or a plainer background.';
+}
+
+async function shotCard(file, video, data, release, cfg, index, count, ball) {
+  const { frames, times } = data;
+  const record = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    session: cfg.session, order: file.lastModified + index, clip: file.name.slice(0, 80),
+    view: cfg.view, hand: cfg.hand, type: area(cfg.zone).type, zone: cfg.zone, fatigue: cfg.fatigue, pressure: cfg.pressure,
+    fps: data.fps, result: null, missDir: '',
+  };
+  const canvas = h('canvas');
+  // Scrub only around this shot, not through the whole session.
+  const nearShot = (i) => frames[i] && Math.abs(frames[i].t - frames[release].t) <= 2;
+  let first = release, final = release;
+  while (nearShot(first - 1)) first--;
+  while (nearShot(final + 1)) final++;
+  const slider = h('input', { type: 'range', min: first, max: final, step: 1, 'aria-label': 'Scrub through frames' });
+  const metricsBox = h('div', { class: 'scroll' });
+  const saveState = h('span', { class: 'muted', role: 'status' });
+  let current = release, result = null, busy = false, wanted = null, saved = false;
+
+  // Coalesce rapid slider movement into one seek at a time.
+  async function show(i) {
+    wanted = i;
+    if (busy) return;
+    busy = true;
+    while (wanted !== null) {
+      const k = wanted; wanted = null; current = k;
+      slider.value = k;
+      await takeTurn(video, async () => {
+        try { await seek(video, times[k]); draw(canvas, video, frames[k], cfg.hand, ball); } catch { /* keep last frame */ }
+      });
+    }
+    busy = false;
+  }
+
+  function update() {
+    result = measure(frames, release, cfg.hand, cfg.view);
+    if (!result) return;
+    if (cfg.view === 'side') result.metrics.releaseAngle = ball?.angle ?? null;
+    record.metrics = result.metrics; record.quality = Math.round(result.quality * 100) / 100;
+    metricsBox.replaceChildren(
+      result.problem ? h('p', { class: 'warn' }, trackingAdvice(result.problem, cfg.hand, cfg.view)) : '',
+      h('table', {}, h('tbody', {}, METRICS[cfg.view].map((def) => h('tr', {},
+        h('td', {}, def.label, h('div', { class: 'muted' }, def.help)),
+        h('td', { class: 'num' }, fmt(def, result.metrics[def.key])))))));
+  }
+
+  const jump = (name, key) => h('button', { onclick: () => show(result.phases[key]) }, name);
+  const step = (name, d) => h('button', { onclick: () => show(Math.max(first, Math.min(final, current + d))) }, name);
+  slider.addEventListener('input', () => show(Number(slider.value)));
+
+  const missRow = h('div', { class: 'dirs', hidden: true }, h('span', {}, 'Where did it miss?'),
+    ['short', 'long', 'left', 'right'].map((d) => h('button', { 'data-dir': d, onclick: (e) => {
+      record.missDir = record.missDir === d ? '' : d;
+      for (const b of missRow.querySelectorAll('button')) b.classList.toggle('on', b.dataset.dir === record.missDir);
+      dirty();
+    } }, d[0].toUpperCase() + d.slice(1))));
+  const resultButtons = ['make', 'miss'].map((r) => h('button', { class: r, onclick: () => {
+    record.result = r;
+    resultButtons.forEach((b, i) => b.classList.toggle('on', ['make', 'miss'][i] === r));
+    missRow.hidden = r !== 'miss';
+    if (r === 'make') record.missDir = '';
+    saveButton.disabled = false;
+    dirty();
+  } }, r === 'make' ? 'Make' : 'Miss'));
+  const saveButton = h('button', { class: 'primary', disabled: true, onclick: async () => {
+    saveButton.disabled = true; saveState.textContent = 'Saving…';
+    try { await ready; await store.save({ ...record }); saved = true; saveState.textContent = 'Saved.'; saveButton.textContent = 'Update'; }
+    catch { saveState.textContent = 'Could not save. Try again.'; saveButton.disabled = false; }
+  } }, 'Save shot');
+  // Moving to a new spot mid-video usually means the later shots moved too.
+  const setSpot = (id) => { record.zone = id; record.type = area(id).type; spot.value = id; dirty(); };
+  const spot = h('select', { onchange: () => { setSpot(spot.value); for (const later of video.spots.slice(index + 1)) later(spot.value); } },
+    AREAS.map((a) => h('option', { value: a.id, selected: a.id === cfg.zone }, a.label)));
+  (video.spots ??= [])[index] = (id) => { if (!saved) setSpot(id); };
+  function dirty() { if (saved) { saveButton.disabled = false; saveState.textContent = 'Unsaved changes.'; } }
+
+  const explain = h('p', { class: 'muted' }, ball
+      ? 'Yellow circles show where the ball was followed. Check that they sit on it, and that the release frame is right. If not, scrub to the right frame and set it.'
+      : 'The release frame is an estimate from arm extension. If it is wrong, scrub to the right frame and set it.'
+        + (cfg.view === 'side' ? ' The ball could not be followed on this shot, so its release angle is blank. Often it leaves the picture too soon: stand nearer the edge furthest from the basket.' : ''));
+  const card = h('div', { class: 'card shot' },
+    h('h3', {}, count > 1 ? `Shot ${index + 1} of ${count}, ${file.name}` : file.name),
+    h('div', { class: 'two' }, h('div', {}, canvas, slider,
+    h('div', { class: 'row' }, step('Back a frame', -1), step('On a frame', 1), jump('Dip', 'dip'), jump('Set point', 'set'), jump('Release', 'release'),
+      h('button', { onclick: () => {
+        if (!frames[current].lm) return;
+        release = current; update(); dirty();
+        saveState.textContent = 'Release updated.';
+      } }, 'Set release to this frame')),
+    explain), h('div', {},
+    h('div', { class: 'tap choice' }, resultButtons),
+    missRow,
+    h('label', {}, count > 1 ? 'Shot from (later unsaved shots in this video follow)' : 'Shot from', spot),
+    h('div', { class: 'row' }, saveButton, h('button', { onclick: () => { if (video.stills) video.stills.fill(null); else if (--video.cards === 0) URL.revokeObjectURL(video.src); card.remove(); } }, 'Dismiss'), saveState),
+    metricsBox)));
+  update();
+  await show(release);
+  return card;
+}
+
+// ---------- live mode ----------
+let live = null, liveCount = 0, recentLive = [];
+const liveSay = (text) => { $('liveStatus').textContent = text; };
+
+$('liveStart').addEventListener('click', async () => {
+  $('liveStart').disabled = true; liveSay('Asking for the camera…');
+  let stream = null;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia || !HTMLVideoElement.prototype.requestVideoFrameCallback) throw new DOMException('', 'NotAllowedError');
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: $('liveCamera').value }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    const video = $('liveVideo'); video.srcObject = stream; await video.play();
+    $('livePanel').hidden = false; $('files').disabled = true;
+    liveSay('Loading the tracker. The first time takes a little while…');
+    const view = $('view').value, hand = $('hand').value;
+    let session = null; cancelled = false;
+    live = { stop() { session?.stop(); stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; } };
+    const mine = live, watch = watchFraming(hand);
+    stream.getVideoTracks()[0].addEventListener('ended', () => { if (live === mine) endLive('The camera stopped.'); });
+    session = await startLive({ video, hand, withBall: view === 'side', onStatus: (text) => { liveSay(text); $('liveSkeleton').width = 1; }, // clears the last skeleton, which would freeze while a shot is read
+      onPose: (lm, W, H) => { const c = $('liveSkeleton'); c.width = W; c.height = H; if (lm) skeleton(c, lm, 1, hand); watch(lm, H); },
+      onShot: (shot) => liveShot(shot, view, hand), onError: (err) => { console.error(err); endLive(err.message); } });
+    if (live !== mine) { session.stop(); return; } // stopped while loading
+    liveSay('Ready. Shoot when you like.');
+  } catch (err) {
+    stream?.getTracks().forEach((t) => t.stop());
+    if (err.message === 'stopped') return;
+    endLive(err.name === 'NotAllowedError' ? 'The camera is not available here. The Claude app blocks it, so open this page in Safari or Chrome instead. If you are already in a browser, allow camera access for claude.ai.'
+      : err.name === 'NotFoundError' ? 'No camera was found on this device.' : err.message || 'Live mode could not start.');
+  }
+});
+// Says what to change until the whole body is in view, so shots are not wasted.
+const FRAMING = { nobody: 'I cannot see you yet.', feet: 'Feet out of view. Step back, or move the camera back.', far: 'You look small. Come closer.', headroom: 'Not enough space above you. Tilt the camera up or step back.', ok: 'Whole body in view. Shoot when you like.' };
+function watchFraming(hand) {
+  const recent = []; let shown = null, spokenAt = 0, wasOk = false;
+  return (lm, height) => {
+    recent.push(framing(lm, height, hand)); if (recent.length > 7) recent.shift();
+    const now = recent[recent.length - 1];
+    if (now === shown || recent.filter((c) => c === now).length < 5) return; // ignore flickers
+    shown = now;
+    $('liveSeen').textContent = FRAMING[now]; $('liveSeen').className = now === 'ok' ? 'ok' : '';
+    // Aloud only while setting up. Later, walking off to fetch the ball is not a problem.
+    if (!wasOk && (now === 'ok' || Date.now() - spokenAt > 4000) && $('liveVoice').checked) { speak(FRAMING[now]); spokenAt = Date.now(); }
+    wasOk ||= now === 'ok';
+  };
+}
+function endLive(text) {
+  live?.stop(); live = null;
+  $('livePanel').hidden = true; $('liveStart').disabled = false; $('files').disabled = false; liveSay(text);
+}
+$('liveStop').addEventListener('click', () => endLive(recentLive.length ? 'Stopped. Mark each shot below as a make or miss, then save it.' : 'Stopped.'));
+document.addEventListener('visibilitychange', () => { if (document.hidden && live) endLive('Live mode stopped because the page was hidden.'); });
+
+for (const v of ['side', 'front']) for (const d of METRICS[v]) if (!d.rough && !$('liveMeasure').querySelector(`[value="${d.key}"]`)) $('liveMeasure').append(h('option', { value: d.key }, d.label));
+
+async function liveShot({ source, release, data, detectBall }, view, hand) {
+  let ball = null;
+  if (detectBall) {
+    try { ball = await trackBall(source, data, release, hand, () => {}, detectBall); }
+    catch (err) { if (!live) throw err; console.error(err); }
+    release = settleRelease(data.frames, release, ball);
+  }
+  const cfg = { ...Object.fromEntries([...SETTINGS, 'session'].map((k) => [k, $(k).value])), view, hand }, n = ++liveCount;
+  const card = await shotCard({ name: `Live shot ${n}`, lastModified: Date.now() }, source, data, release, cfg, 0, 1, ball);
+  $('results').prepend(card);
+  recentLive.push({ source, release });
+  if (recentLive.length > 20) { const old = recentLive.shift(); old.source.forget(old.release); } // older shots keep one picture
+  const got = measure(data.frames, release, hand, view);
+  if (view === 'side') got.metrics.releaseAngle = ball?.angle ?? null;
+  callOut(n, got, view, hand, area(cfg.zone).type);
+}
+
+// Report one number, against the player's own makes. Single shots are noisy, so it only
+// says "different" beyond 2 SD, and never gives an instruction.
+function callOut(n, { metrics, problem }, view, hand, type) {
+  const def = METRICS[view].find((d) => d.key === $('liveMeasure').value) ?? METRICS[view][0], value = metrics[def.key];
+  const makes = store.shots.filter((s) => s.result === 'make' && s.view === view && s.hand === hand && s.type === type).map((s) => s.metrics[def.key]).filter(Number.isFinite);
+  const known = makes.length >= MIN_PER_GROUP, away = known && value != null ? (value - mean(makes)) / sd(makes) : 0;
+  const verdict = value == null ? 'not read on this shot' : !known ? '' : Math.abs(away) > 2 ? `${away > 0 ? 'higher' : 'lower'} than your makes` : 'like your makes';
+  $('liveValue').textContent = value == null ? '' : fmt(def, value);
+  $('liveNote').textContent = `Shot ${n}: ${def.label}${verdict ? `, ${verdict}` : ''}${known ? ` (they average ${fmt(def, mean(makes))})` : ''}`;
+  liveSay(problem ? `Ready. ${trackingAdvice(problem, hand, view)}` : 'Ready for the next shot.');
+  if ($('liveVoice').checked) speak(value == null && problem ? trackingAdvice(problem, hand, view) : value == null ? `${def.label.replace(/ at .*/, '')} not read on this shot.` : `${def.label.replace(/ at .*/, '')}: ${value.toFixed(def.dp) + { '°': ' degrees', ' s': ' seconds', ' torsos': ' torsos', ' sw': ' shoulder widths' }[def.unit]}${verdict ? `, ${verdict}` : ''}.`);
+}
+let voice = null;
+if (window.claude) window.claude.use('tts').then((t) => { voice = t; $('voiceRow').hidden = !t; }, () => {});
+function speak(text) { voice?.speak(text, { language: 'en' }).catch((err) => { if (err?.code === 'not_granted') { voice = null; $('voiceRow').hidden = true; } }); }
+
+// ---------- shots tab ----------
+const sortShots = () => [...store.shots].sort((a, b) => a.session.localeCompare(b.session) || a.order - b.order);
+
+function csv() {
+  const keys = [...new Set([...METRICS.side, ...METRICS.front].map((m) => m.key))];
+  const cols = ['id', 'quick', 'session', 'order', 'clip', 'view', 'hand', 'type', 'zone', 'fatigue', 'pressure', 'result', 'missDir', 'quality', 'fps'];
+  const cell = (v) => {
+    let s = v == null ? '' : String(v);
+    if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = "'" + s; // no spreadsheet formulas
+    return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+  };
+  return [[...cols, ...keys].join(','), ...sortShots().map((s) =>
+    [...cols.map((c) => cell(s[c])), ...keys.map((k) => cell(s.metrics[k]))].join(','))].join('\n');
+}
+async function exportCsv(status) {
+  const data = csv(), filename = 'shot-lab.csv';
+  try {
+    if (window.claude) {
+      const downloads = await window.claude.use('downloads');
+      if (!downloads) throw new Error('unavailable');
+      await downloads.save({ filename, data });
+    } else {
+      const a = h('a', { href: URL.createObjectURL(new Blob([data], { type: 'text/csv' })), download: filename });
+      a.click();
+    }
+  } catch { status.textContent = 'The download did not happen.'; }
+}
+
+function renderShots() {
+  const root = $('view-shots');
+  const shots = sortShots().reverse().filter((s) => !s.quick);
+  if (!shots.length && !store.logs.length) { root.replaceChildren(h('div', { class: 'card' }, 'No saved shots yet. Analyse a clip and save its shots, or use Log to record shots without filming.')); return; }
+  const status = h('span', { class: 'muted', role: 'status' });
+  const logs = [...store.logs].sort((a, b) => b.entries[0].t - a.entries[0].t);
+  root.replaceChildren(h('div', { class: 'card' },
+    h('h2', {}, 'Saved shots'), h('div', { class: 'row' }, h('button', { onclick: () => exportCsv(status) }, 'Export CSV'), status),
+    logs.length ? h('div', {}, h('h3', {}, 'Quick logs'), h('div', { class: 'scroll' }, h('table', {}, h('tbody', {}, logs.map((log) => {
+      const list = unpackLog(log); let armed = false;
+      return h('tr', {}, h('td', {}, log.session), h('td', {}, `${list.filter((s) => s.result === 'make').length}/${list.length} made`),
+        h('td', {}, [...new Set(list.map((s) => area(s.zone).label))].join(', ')),
+        h('td', {}, h('button', { onclick: async (e) => {
+          if (!armed) { armed = true; e.target.textContent = 'Confirm delete'; return; }
+          try {
+            await store.remove(log.id);
+            delete pending[log.id]; keepPending();
+            if (logging?.id === log.id) logging = null;
+            take(raw.filter((d) => d.id !== log.id)); refresh();
+          } catch { status.textContent = 'Could not delete.'; }
+        } }, 'Delete')));
+    }))))) : '',
+    !shots.length ? '' : h('h3', {}, 'Filmed shots'),
+    !shots.length ? '' : h('div', { class: 'scroll' }, h('table', { class: 'list' },
+      h('thead', {}, h('tr', {}, ['Result', 'Shot from', 'Session and clip', 'View and tracking', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, shots.map((s) => {
+        let armed = false;
+        return h('tr', {},
+          h('td', { class: 'res' }, h('span', { class: 'key ' + (s.result === 'make' ? 'make' : 'miss') }), (s.result === 'make' ? 'Make' : 'Miss') + (s.missDir ? `, ${s.missDir}` : '')),
+          h('td', {}, h('select', { 'aria-label': 'Shot from', onchange: async (e) => {
+            try { await store.save({ ...s, zone: e.target.value, type: area(e.target.value).type }); } catch { status.textContent = 'Could not save.'; }
+          } }, s.zone ? null : h('option', { value: '', selected: true, disabled: true }, `${TYPE[s.type] || s.type}, spot not set`),
+          AREAS.map((a) => h('option', { value: a.id, selected: a.id === s.zone }, a.label)))),
+          h('td', { class: 'meta' }, `${s.session}, ${s.clip}`),
+          h('td', { class: 'meta' }, `${s.view === 'front' ? 'Front' : 'Side'}, ${Math.round(s.quality * 100)}% tracked`),
+          h('td', { class: 'act' }, h('button', { onclick: async (e) => {
+            if (!armed) { armed = true; e.target.textContent = 'Confirm delete'; return; }
+            try { await store.remove(s.id); } catch { status.textContent = 'Could not delete.'; }
+          } }, 'Delete')));
+      }))))));
+}
+
+// ---------- insights tab ----------
+const filters = { view: 'side', type: 'all', hand: 'all', zone: 'all' };
+let tipEl = null;
+
+function stripPlot(row) {
+  const W = window.innerWidth < 600 ? 340 : 640, H = 74, L = 52, R = 14; // keeps text legible on phones
+  const all = [...row.makes, ...row.misses];
+  let lo = Math.min(...all), hi = Math.max(...all);
+  if (lo === hi) { const pad = Math.abs(lo) * 0.05 || 0.5; lo -= pad; hi += pad; }
+  const x = (v) => L + (v - lo) / (hi - lo) * (W - L - R);
+  const svg = h('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${row.def.label}: makes and misses` });
+  [['Makes', row.makes, 18, 'var(--make)'], ['Misses', row.misses, 46, 'var(--miss)']].forEach(([name, vals, y, color]) => {
+    svg.append(h('text', { x: 0, y: y + 4 }, name), h('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: 'var(--line)' }));
+    vals.forEach((v, i) => svg.append(h('circle', { cx: x(v), cy: y + ((i % 3) - 1) * 5, r: name === 'Makes' ? 4.5 : 3.8, fill: name === 'Makes' ? color : 'var(--bg)', stroke: name === 'Makes' ? 'var(--bg)' : color, 'stroke-width': name === 'Makes' ? 1.5 : 2.2 },
+      h('title', {}, fmt(row.def, v)))));
+    if (vals.length) svg.append(h('rect', { x: x(mean(vals)) - 1.5, y: y - 12, width: 3, height: 24, fill: 'var(--text)' }, h('title', {}, `Mean ${fmt(row.def, mean(vals))}`)));
+  });
+  svg.append(h('text', { x: L, y: H - 2 }, fmt(row.def, lo)), h('text', { x: W - R, y: H - 2, 'text-anchor': 'end' }, fmt(row.def, hi)));
+  return svg;
+}
+
+const VERDICT = { differs: 'Differs', possible: 'Possible: collect more', none: 'No clear difference', need: 'Not enough shots' };
+
+function contextTable(title, shots, keyOf, labels) {
+  const rows = Object.entries(labels).map(([k, label]) => {
+    const group = shots.filter((s) => keyOf(s) === k);
+    const made = group.filter((s) => s.result === 'make').length;
+    const [lo, hi] = wilson(made, group.length);
+    return group.length ? h('tr', {}, h('td', {}, label), h('td', { class: 'num' }, `${made}/${group.length}`),
+      h('td', { class: 'num' }, `${Math.round(made / group.length * 100)}%`),
+      h('td', { class: 'num' }, `${Math.round(lo * 100)}–${Math.round(hi * 100)}%`)) : null;
+  }).filter(Boolean);
+  return rows.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, title), h('th', { class: 'num' }, 'Made'), h('th', { class: 'num' }, 'Rate'), h('th', { class: 'num' }, '95% range'))), h('tbody', {}, rows)) : null;
+}
+
+// Early or late half of each session, by clip order.
+function halves(shots) {
+  const out = new Map();
+  shots = shots.filter((s) => !s.set); // a set entered at once has no order
+  for (const session of new Set(shots.map((s) => s.session))) {
+    const list = shots.filter((s) => s.session === session);
+    if (list.length >= 4) list.forEach((s, i) => out.set(s.id, i < list.length / 2 ? 'early' : 'late'));
+  }
+  return out;
+}
+
+// The feedback: one thing to try, then the conditions, miss pattern and form it was drawn from.
+const pct = (x) => `${Math.round(x * 100)}%`;
+const link = (key) => h('a', { href: SOURCES[key].url, target: '_blank', rel: 'noopener' }, SOURCES[key].name);
+
+function feedbackCard(base, shots, rows) {
+  const items = [], tries = [];
+  const say = (title, ...body) => items.push(h('div', { class: 'metric' }, h('h3', {}, title), h('p', {}, ...body)));
+
+  const conditions = [
+    ['tired', 'fresh', conditionEffect(base, (s) => s.fatigue === 'tired', (s) => s.fatigue === 'fresh', 0.025)],
+    ['under pressure', 'relaxed', conditionEffect(base, (s) => s.pressure === 'some', (s) => s.pressure === 'none', 0.025)],
+  ];
+  const known = conditions.filter((c) => c[2]);
+  say('Conditions', !known.length ? `Needs ${MIN_AREA} shots each way, for example ${MIN_AREA} fresh and ${MIN_AREA} tired.`
+    : known.map(([a, b, e]) => e.clear ? `Your make rate is ${Math.round(Math.abs(e.change) * 100)} percentage points ${e.change < 0 ? 'lower' : 'higher'} when ${a} than when ${b}. ` : `No clear change when ${a} compared with ${b}. `).join('') + 'Compared within the same shot type, so distance is not to blame.');
+  if (conditions[0][2]?.clear && conditions[0][2].change < 0) tries.push({ key: 'fatigue', source: 'fatigue', strength: 'Strongest: a meta-analysis agrees with your own data.',
+    text: 'Your shooting drops when you are tired. Do form work early in the session, then finish with a short set while tired and track that rate on its own.' });
+
+  const pattern = missPattern(base);
+  say('Miss pattern', !pattern ? `Needs ${MIN_AREA} misses with a direction marked.`
+    : pattern.clear ? `${pattern.k} of ${pattern.n} misses went ${pattern.dir}, more than an even spread would give. ${['short', 'long'].includes(pattern.dir) ? 'That points to distance control.' : 'That points to aim or alignment.'}`
+      : `No direction stands out across ${pattern.n} misses.`);
+
+  const pooled = new Set(shots.map((s) => s.type)).size > 1;
+  const testable = rows.filter((r) => r.testable), found = testable.filter((r) => r.verdict === 'differs').sort((a, b) => Math.abs(b.g) - Math.abs(a.g))[0];
+  say('Your form', !shots.length ? 'Needs filmed shots. Quick logs record where and when you make shots, not how.' : pooled ? 'Choose one shot type or court area above. Form changes with distance, so mixing them would mislead.'
+    : !testable.length ? `Needs ${MIN_PER_GROUP} makes and ${MIN_PER_GROUP} misses of this shot.`
+      : found ? `${found.def.label} differs most: ${fmt(found.def, mean(found.makes))} on makes, ${fmt(found.def, mean(found.misses))} on misses.`
+        : 'Your form looks the same on makes and misses. The cause is more likely something this app cannot see, such as aim, or chance.');
+  if (!pooled && shots.length) {
+    const typical = TYPICAL[shots[0].type], knee = rows.find((r) => r.def.key === 'kneeDip'), arc = rows.find((r) => r.def.key === 'releaseAngle');
+    const has = (r) => r && r.makes.length >= MIN_PER_GROUP;
+    if (has(knee) || has(arc)) items.push(h('p', { class: 'muted' },
+      has(knee) ? `Your makes average ${fmt(knee.def, mean(knee.makes))} at the knee; ten professionals averaged ${typical.knee[0]}° ± ${typical.knee[1]}. ` : '',
+      has(arc) ? `Your makes leave at ${fmt(arc.def, mean(arc.makes))}; study averages run from about 51° to 61°. ` : '',
+      'These show what is typical, not a target. Source: ', link('pros'), '.'));
+  }
+  if (!pooled && found) tries.push({ key: found.def.key, higher: mean(found.makes) > mean(found.misses), ...formAdvice(found.def.key, mean(found.makes) > mean(found.misses)) });
+  if (pattern?.clear) tries.push({ key: 'miss', strength: 'Weak: reasoning, not a research finding.',
+    text: { short: 'Aim for the back of the rim, and let your legs supply the extra distance.', long: 'Keep the same rhythm but soften the finish, aiming just over the front of the rim.',
+      left: 'Check that your feet and shooting elbow line up with the rim, then hold your follow-through at it.', right: 'Check that your feet and shooting elbow line up with the rim, then hold your follow-through at it.' }[pattern.dir] });
+
+  const [first] = tries, f = store.focus;
+  const box = h('div', { class: 'try' }, h('h3', {}, 'One thing to try'));
+  if (first) {
+    const status = h('span', { class: 'muted', role: 'status' });
+    const working = f?.key === first.key && f.type === filters.type && f.zone === filters.zone;
+    box.append(h('p', {}, first.text),
+      h('p', { class: 'muted' }, `Evidence: ${first.strength} `, first.source ? link(first.source) : null),
+      working ? '' : h('div', { class: 'row' }, h('button', { class: 'primary', onclick: async () => {
+        try { await store.save({ id: 'focus', kind: 'focus', key: first.key, text: first.text, type: filters.type, zone: filters.zone, view: filters.view, hand: filters.hand, since: Date.now() }); }
+        catch { status.textContent = 'Could not save.'; }
+      } }, f ? 'Work on this instead' : 'Work on this'), status));
+  } else box.append(h('p', {}, 'Nothing stands out clearly enough to change. Keep logging shots.'));
+  items.unshift(box, ...(f ? [focusCheck(f)] : []));
+  return h('div', { class: 'card' }, h('h2', {}, 'Your feedback'), items);
+}
+
+// Did the thing you are working on help? Compares shots filmed before and after you started.
+function focusCheck(f) {
+  const same = store.shots.filter((s) => (f.type === 'all' || s.type === f.type) && (f.zone === 'all' || s.zone === f.zone) && (f.hand === 'all' || s.hand === f.hand));
+  const after = same.filter((s) => s.order >= f.since), before = same.filter((s) => s.order < f.since);
+  const change = conditionEffect(same, (s) => s.order >= f.since, (s) => s.order < f.since);
+  const def = METRICS[f.view].find((d) => d.key === f.key);
+  const value = (list) => { const v = list.filter((s) => s.view === f.view).map((s) => s.metrics[f.key]).filter(Number.isFinite); return v.length ? fmt(def, mean(v)) : '–'; };
+  const rate = (list) => list.length ? `${list.filter((s) => s.result === 'make').length}/${list.length}` : '–';
+  return h('div', { class: 'metric' }, h('h3', {}, 'Is it helping?'), h('p', {}, 'Working on: ' + f.text),
+    h('p', {}, `Made ${rate(before)} before, ${rate(after)} since.` + (def ? ` ${def.label}: ${value(before)} before, ${value(after)} since.` : '')),
+    h('p', { class: 'muted' }, !change ? `Film at least ${MIN_AREA} more shots after starting to judge this.`
+      : change.clear ? `Your make rate is clearly ${change.change > 0 ? 'up' : 'down'}. Practice alone could also explain it.` : 'No clear change in make rate yet.'),
+    h('button', { onclick: () => store.remove('focus').catch(() => {}) }, 'Stop working on this'));
+}
+
+// ---------- court tab ----------
+const court = { by: 'rate', type: 'all', zone: null };
+const AREA_VERDICT = { strong: 'Strong', weak: 'Struggling', even: 'Similar', alone: 'Nothing to compare yet', need: `Under ${MIN_AREA} shots` };
+
+function renderCourt() {
+  const root = $('view-court');
+  const all = sortShots(), placed = all.filter((s) => s.zone), unplaced = all.length - placed.length;
+  const stats = areaStats(placed, (id) => area(id).points), of = (id) => stats.find((r) => r.zone === id);
+  const top = court.by === 'rate' ? 1 : 2; // points per shot: 2.0 is an excellent ceiling
+  const worth = (r) => (court.by === 'rate' ? r.rate : r.pps);
+  const show = (r) => (court.by === 'rate' ? pct(r.rate) : r.pps.toFixed(2));
+  const pick = (id) => { court.zone = court.zone === id ? null : id; renderCourt(); root.querySelector(`[data-area="${id}"]`)?.focus({ preventScroll: true }); };
+  const map = courtSvg(h, { scored: true, selected: court.zone, onpick: pick, look: (a) => {
+    const r = of(a.id);
+    if (!r) return { lines: a.id === 'ft' ? ['FT'] : ['–'], strength: null, name: `${a.label}, no shots yet` };
+    return { lines: [show(r), `${r.made}/${r.n}`], strength: r.n >= MIN_AREA ? Math.min(1, worth(r) / top) : null, name: `${a.label}, made ${r.made} of ${r.n}, ${AREA_VERDICT[r.verdict]}` };
+  } });
+  const toggle = h('div', { class: 'row' }, [['rate', 'Make rate'], ['points', 'Points per shot']].map(([k, label]) =>
+    h('button', { class: court.by === k ? 'on' : null, 'aria-pressed': String(court.by === k), onclick: () => { court.by = k; renderCourt(); } }, label)));
+  const list = (v) => stats.filter((r) => r.verdict === v).sort((a, b) => (v === 'weak' ? a.pps - b.pps : b.pps - a.pps)).map((r) => `${area(r.zone).label} (${r.pps.toFixed(2)} points per shot)`).join(', ');
+  const strong = list('strong'), weak = list('weak'), ready = stats.filter((r) => r.points > 1 && r.n >= MIN_AREA).length;
+  const verdict = !ready ? h('p', {}, `Areas are judged once they have ${MIN_AREA} shots.`)
+    : strong || weak ? h('div', {}, strong ? h('p', {}, h('strong', {}, 'Most impactful: '), strong) : null, weak ? h('p', {}, h('strong', {}, 'Struggling: '), weak) : null)
+      : h('p', {}, 'No area is clearly better or worse than the rest yet. Differences on the map could still be chance.');
+  root.replaceChildren(h('div', { class: 'two' },
+    h('div', { class: 'card' }, h('h2', {}, 'Your court'), toggle, map,
+      h('div', { class: 'scale' }, h('span', {}, court.by === 'rate' ? '0%' : '0', h('i'), court.by === 'rate' ? '100% made' : '2+ points per shot'), h('span', {}, h('i', { class: 'bare' }), `Under ${MIN_AREA} shots`)),
+      h('p', { class: 'muted' }, 'Tap an area for its statistics. Seen facing the basket, so left is your left. Not to scale.'),
+      verdict,
+      unplaced ? h('p', { class: 'warn' }, `${unplaced} saved ${unplaced === 1 ? 'shot has' : 'shots have'} no court spot. Set it in the Shots tab to include ${unplaced === 1 ? 'it' : 'them'}.`) : null),
+    h('div', {}, ...(court.zone ? areaDetail(area(court.zone), of(court.zone)) : []),
+    stats.length ? h('div', { class: 'card' }, h('h2', {}, 'All areas'), h('p', { class: 'muted' }, 'Per shot is the average points each attempt earns. Strong and Struggling mean clearly different from your other areas.'), h('div', { class: 'scroll' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['Area', 'Made', 'Rate', 'Per shot', 'Verdict'].map((t, i) => h('th', { class: i && i < 4 ? 'num' : null }, t)))),
+      h('tbody', {}, [...stats].sort((a, b) => b.pps - a.pps).map((r) => h('tr', {}, h('td', {}, area(r.zone).label), h('td', { class: 'num' }, `${r.made}/${r.n}`),
+        h('td', { class: 'num' }, pct(r.rate)), h('td', { class: 'num' }, r.pps.toFixed(2)), h('td', {}, r.points === 1 ? 'Not ranked' : AREA_VERDICT[r.verdict]))))))) : '')));
+}
+
+function areaDetail(a, r) {
+  if (!r) return [h('div', { class: 'card' }, h('h2', {}, a.label), h('p', {}, 'No shots saved from here yet.'))];
+  const shots = r.shots, misses = shots.filter((s) => s.missDir);
+  const half = halves(sortShots()), rate = (list) => `${list.filter((s) => s.result === 'make').length}/${list.length}`;
+  const views = ['side', 'front'].map((view) => ({ view, rows: compare(shots, view).filter((x) => x.makes.length + x.misses.length) })).filter((v) => v.rows.length);
+  const avg = (def, v) => (v.length ? fmt(def, mean(v)) : '–');
+  const sessions = [...new Set(shots.map((s) => s.session))].slice(-6);
+  return [h('div', { class: 'card', id: 'area' },
+    h('h2', {}, a.label, h('span', { class: 'badge' }, a.points === 1 ? 'Not ranked' : AREA_VERDICT[r.verdict])),
+    h('p', {}, h('strong', {}, `${r.made} of ${r.n} made, ${pct(r.rate)}`), `. Your true rate here is probably between ${pct(r.range[0])} and ${pct(r.range[1])}. Worth ${r.pps.toFixed(2)} points per shot.`),
+    misses.length ? h('p', {}, 'Misses: ' + ['short', 'long', 'left', 'right'].map((d) => `${d} ${misses.filter((s) => s.missDir === d).length}`).join(', ')) : h('p', { class: 'muted' }, 'No miss directions marked here.'),
+    h('p', {}, 'By session: ' + sessions.map((d) => `${d} ${rate(shots.filter((s) => s.session === d))}`).join(', ')),
+    h('div', { class: 'scroll' },
+      contextTable('Fatigue', shots, (s) => s.fatigue, { fresh: 'Fresh', moderate: 'Moderate', tired: 'Tired' }),
+      contextTable('Pressure', shots, (s) => s.pressure, { none: 'None', some: 'Game-like' }),
+      contextTable('Time in session', shots, (s) => half.get(s.id), { early: 'First half', late: 'Second half' })),
+    views.map(({ view, rows }) => h('div', { class: 'scroll' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, `Average form (${view} view)`), h('th', { class: 'num' }, 'All'), h('th', { class: 'num' }, 'Makes'), h('th', { class: 'num' }, 'Misses'))),
+      h('tbody', {}, rows.map((x) => h('tr', {}, h('td', {}, x.def.label, x.verdict === 'differs' ? h('span', { class: 'badge differs' }, VERDICT.differs) : null),
+        h('td', { class: 'num' }, avg(x.def, [...x.makes, ...x.misses])), h('td', { class: 'num' }, avg(x.def, x.makes)), h('td', { class: 'num' }, avg(x.def, x.misses)))))))),
+    h('button', { onclick: () => { Object.assign(filters, { zone: a.id, type: 'all', hand: 'all' }); location.hash = '#insights'; } }, 'See full feedback for this area'))];
+}
+
+function renderInsights() {
+  const root = $('view-insights');
+  const select = (key, options) => h('select', { onchange: (e) => { filters[key] = e.target.value; renderInsights(); } },
+    Object.entries(options).map(([v, l]) => h('option', { value: v, selected: filters[key] === v }, l)));
+  const bar = h('div', { class: 'card fields' },
+    h('label', {}, 'Camera view', select('view', { side: 'Side', front: 'Front' })),
+    h('label', {}, 'Shot type', select('type', { all: 'All', ...TYPE })),
+    h('label', {}, 'Court area', select('zone', { all: 'All', ...AREA_NAMES })),
+    h('label', {}, 'Hand', select('hand', { all: 'All', right: 'Right', left: 'Left' })));
+  const base = sortShots().filter((s) => (filters.type === 'all' || s.type === filters.type) && (filters.zone === 'all' || s.zone === filters.zone) && (filters.hand === 'all' || s.hand === filters.hand));
+  const shots = base.filter((s) => s.view === filters.view);
+  const makes = shots.filter((s) => s.result === 'make').length, misses = shots.length - makes;
+  if (!base.length) { root.replaceChildren(bar, h('div', { class: 'card' }, 'No saved shots match these filters yet.')); return; }
+
+  const rows = compare(shots, filters.view);
+  const flagged = unusual(shots, filters.view);
+  const summary = h('div', { class: 'card' },
+    h('div', { class: 'tally' }, h('div', {}, h('b', {}, String(makes)), 'filmed makes'), h('div', {}, h('b', {}, String(misses)), 'filmed misses')),
+    makes >= MIN_PER_GROUP && misses >= MIN_PER_GROUP
+      ? h('p', {}, `With this many shots, only differences of about d = ${detectableD(makes, misses).toFixed(1)} or larger are likely to be detected. “No clear difference” does not mean there is none.`)
+      : h('p', {}, `Comparisons start at ${MIN_PER_GROUP} makes and ${MIN_PER_GROUP} misses. Around 30 of each gives a much more useful picture.`),
+    filters.type === 'all' && new Set(shots.map((s) => s.type)).size > 1
+      ? h('p', { class: 'warn' }, 'Shot types are pooled. Mechanics and make rate both change with distance, so filter to one shot type before reading differences.') : null);
+
+  let attribution;
+  if (!flagged) {
+    attribution = h('p', {}, `Needs at least ${MIN_PER_GROUP} makes to define your usual range.`);
+  } else {
+    const count = (result) => {
+      const g = flagged.filter((f) => f.shot.result === result);
+      return [g.filter((f) => f.flags.length).length, g.length];
+    };
+    const [mk, mkn] = count('make'), [ms, msn] = count('miss');
+    const list = flagged.filter((f) => f.shot.result === 'miss' && f.flags.length).reverse();
+    attribution = h('div', {},
+      h('p', {}, h('strong', {}, `${ms} of ${msn} misses`), ` had at least one measure far outside your makes (more than 2 SD). For comparison, ${mk} of ${mkn} makes did too.`),
+      h('p', { class: 'muted' }, 'Only the gap between those two rates points to mechanics. Misses that look like your makes may come from things this app cannot see: aim, ball spin, grip, or chance.'),
+      list.length ? h('details', {}, h('summary', {}, 'Unusual misses'), h('table', {}, h('tbody', {}, list.map((f) => h('tr', {},
+        h('td', {}, `${f.shot.session}, ${f.shot.clip}${f.shot.missDir ? ', ' + f.shot.missDir : ''}`),
+        h('td', {}, f.flags.map((x) => h('div', {}, `${x.def.label}: ${fmt(x.def, f.shot.metrics[x.def.key])}, ${x.z > 0 ? 'higher' : 'lower'} than usual`))))))))
+        : null);
+  }
+
+  const mechanics = h('div', { class: 'card' },
+    h('h2', {}, 'Makes compared with misses'),
+    h('p', { class: 'muted' }, h('span', { class: 'key make' }), 'makes  ', h('span', { class: 'key miss' }), 'misses. The bar marks each mean. g is Hedges’ g (misses minus makes); p is corrected across all measures by permutation. This is correlational, and assumes shots are independent.'),
+    [...rows].sort((a, b) => (Number.isFinite(b.g) ? Math.abs(b.g) : -1) - (Number.isFinite(a.g) ? Math.abs(a.g) : -1)).map((r) => {
+      if (!r.makes.length && !r.misses.length) return null;
+      const side = (v) => v.length ? `${fmt(r.def, mean(v))}${v.length > 1 ? ` (SD ${sd(v).toFixed(r.def.dp)})` : ''}, n = ${v.length}` : '–';
+      return h('div', { class: 'metric' },
+        h('h3', {}, r.def.label, h('span', { class: 'badge ' + r.verdict }, VERDICT[r.verdict])),
+        h('p', { class: 'muted' }, `Makes ${side(r.makes)}. Misses ${side(r.misses)}.` + (r.testable ? ` g = ${r.g.toFixed(2)}, p ${r.p < 0.001 ? '< 0.001' : '= ' + r.p.toFixed(3)}` : '')),
+        stripPlot(r));
+    }));
+
+  const half = halves(base);
+  const missDirs = base.filter((s) => s.result === 'miss' && s.missDir);
+  const context = h('div', { class: 'card' },
+    h('h2', {}, 'Things other than mechanics'),
+    h('p', { class: 'muted' }, 'Make rate by condition, using filmed shots from both camera views and quick logs. Overlapping ranges mean the data cannot yet separate the groups.'),
+    h('div', { class: 'scroll' },
+      contextTable('Fatigue', base, (s) => s.fatigue, { fresh: 'Fresh', moderate: 'Moderate', tired: 'Tired' }),
+      contextTable('Pressure', base, (s) => s.pressure, { none: 'None', some: 'Game-like' }),
+      contextTable('Shot type', base, (s) => s.type, TYPE),
+      contextTable('Time in session', base, (s) => half.get(s.id), { early: 'First half', late: 'Second half' })),
+    missDirs.length ? h('p', {}, 'Miss direction: ' + ['short', 'long', 'left', 'right'].map((d) => `${d} ${missDirs.filter((s) => s.missDir === d).length}`).join(', ')) : null);
+
+  if (!shots.length) { root.replaceChildren(bar, feedbackCard(base, shots, rows), context); return; } // quick logs only
+  root.replaceChildren(bar, h('div', { class: 'two' }, feedbackCard(base, shots, rows), h('div', {}, summary, h('div', { class: 'card' }, h('h2', {}, 'Was it mechanics?'), attribution), context)), mechanics);
+}
+
+// ---------- log tab ----------
+let logging = null, logArea = 'ft', logStatusText = '';
+const LOG_MAX = 300; // keeps each saved document small
+const localDate = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+function logStatus(text) { logStatusText = text; if ($('logStatus')) $('logStatus').textContent = text; }
+
+function changeLog(edit) {
+  if (!logging || logging.session !== localDate() || logging.entries.length >= LOG_MAX) {
+    logging = { id: `log-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, kind: 'log', session: localDate(), entries: [] };
+  }
+  logging = { ...logging, entries: edit(logging.entries) };
+  pending[logging.id] = logging;
+  keepPending(); logStatus('Saving…'); take(raw); refresh(); sendPending();
+}
+
+function buildLog() {
+  const pick = (id, label, options) => h('label', {}, label, h('select', { id }, Object.entries(options).map(([v, t]) => h('option', { value: v }, t))));
+  const now = () => ({ z: logArea, h: $('logHand').value, f: $('logFatigue').value, p: $('logPressure').value, t: Date.now() });
+  const add = (entry) => changeLog((list) => [...list, { ...now(), ...entry }]);
+  const setMade = h('input', { type: 'number', inputmode: 'numeric', min: 0, max: 200, id: 'setMade' });
+  const setTried = h('input', { type: 'number', inputmode: 'numeric', min: 1, max: 200, id: 'setTried' });
+  const setNote = h('p', { class: 'warn', role: 'status', hidden: true });
+  $('view-log').replaceChildren(h('div', { class: 'two' },
+    h('div', { class: 'card' }, h('h2', {}, 'Quick log'), h('div', { id: 'logCourt' })), h('div', {}, h('div', { class: 'card' },
+      h('p', { id: 'logWhere', role: 'status' }),
+      h('div', { class: 'tap' }, h('button', { id: 'logMake', class: 'make', onclick: () => add({ r: 1 }) }, 'Make'), h('button', { id: 'logMiss', class: 'miss', onclick: () => add({ r: 0 }) }, 'Miss')),
+      h('div', { class: 'dirs', id: 'logDirs' }, h('span', {}, 'Where did the last miss go?'), ['short', 'long', 'left', 'right'].map((d) => h('button', { 'data-dir': d, onclick: () =>
+        changeLog((list) => list.map((e, i) => (i === list.length - 1 ? { ...e, d: e.d === d ? '' : d } : e))) }, d[0].toUpperCase() + d.slice(1)))),
+      h('div', { class: 'row' }, h('button', { id: 'logUndo', onclick: () => changeLog((list) => list.slice(0, -1)) }, 'Undo last'), h('span', { id: 'logStatus', class: 'muted', role: 'status' }, logStatusText)),
+      h('p', { class: 'muted' }, 'If you also film and save a shot, do not log it here too, or it will count twice.')),
+    h('div', { class: 'card fields' }, pick('logFatigue', 'Fatigue', { fresh: 'Fresh', moderate: 'Moderate', tired: 'Tired' }),
+      pick('logPressure', 'Pressure', { none: 'None', some: 'Timed, contested or game-like' }), pick('logHand', 'Shooting hand', { right: 'Right', left: 'Left' })),
+    h('div', { class: 'card' }, h('details', {}, h('summary', {}, 'Add a whole set at once'),
+      h('p', { class: 'muted' }, 'Uses the area and conditions chosen above. Order and miss directions are not recorded.'),
+      h('div', { class: 'row' }, h('label', {}, 'Made', setMade), h('label', {}, 'Out of', setTried),
+        h('button', { onclick: () => {
+          const m = Number(setMade.value), n = Number(setTried.value);
+          const ok = setMade.value !== '' && Number.isInteger(m) && Number.isInteger(n) && n >= 1 && n <= 200 && m >= 0 && m <= n;
+          setNote.hidden = ok;
+          if (!ok) { setNote.textContent = 'Enter whole numbers, with made no higher than attempts (up to 200).'; return; }
+          add({ n, m }); setMade.value = ''; setTried.value = '';
+        } }, 'Add set')), setNote)))));
+  $('logHand').value = $('hand').value; $('logFatigue').value = 'fresh'; $('logPressure').value = 'none';
+}
+
+function renderLog() {
+  if (!$('logCourt')) buildLog(); // built once, so a sync never clears what you are typing
+  const mine = logging ? unpackLog(logging) : [], last = logging?.entries.at(-1);
+  const tally = (list) => `${list.filter((s) => s.result === 'make').length}/${list.length}`;
+  $('logCourt').replaceChildren(courtSvg(h, { selected: logArea,
+    onpick: (id) => { logArea = id; renderLog(); $('logCourt').querySelector(`[data-area="${id}"]`).focus({ preventScroll: true }); },
+    look: (a) => { const list = mine.filter((s) => s.zone === a.id); return { lines: list.length ? [tally(list)] : a.id === 'ft' ? ['FT'] : [], strength: null, name: `${a.label}${list.length ? `, ${tally(list)} made` : ''}` }; } }));
+  const here = mine.filter((s) => s.zone === logArea);
+  $('logWhere').replaceChildren(h('strong', {}, area(logArea).label), h('span', {}, `${here.length ? tally(here) + ' here' : 'No shots here yet'}${mine.length ? `, ${tally(mine)} in all` : ''}`));
+  const missed = last && last.n == null && !last.r;
+  $('logDirs').classList.toggle('off', !missed);
+  for (const b of $('logDirs').querySelectorAll('button')) { b.disabled = !missed; b.classList.toggle('on', !!missed && last.d === b.dataset.dir); }
+  $('logUndo').disabled = !last;
+}
+
+// ---------- tabs ----------
+function route() {
+  const tab = ['log', 'shots', 'court', 'insights'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'analyse';
+  for (const t of ['analyse', 'log', 'shots', 'court', 'insights']) $('view-' + t).hidden = t !== tab;
+  for (const a of document.querySelectorAll('nav a')) { a.classList.toggle('active', a.hash === '#' + tab); a.toggleAttribute('aria-current', a.hash === '#' + tab); }
+  if (tab === 'log') renderLog();
+  if (tab === 'shots') renderShots();
+  if (tab === 'court') renderCourt();
+  if (tab === 'insights') renderInsights();
+}
+function refresh() {
+  $('shotCount').textContent = store.shots.length ? `(${store.shots.length})` : '';
+  route();
+}
+$('spotPicker').open = window.innerWidth > 800; // room for it beside the video controls
+window.addEventListener('hashchange', route);
+route();

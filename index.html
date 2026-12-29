@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shot Lab</title>
+<meta name="claude:search" content="A basketball shooting analyser. You upload clips of your jump shot or free throw, it tracks your body on your device, measures shooting mechanics, and compares your makes with your misses over time, with a court map of where you shoot well or struggle. You can also log makes and misses without filming, or use a live camera mode that measures and calls out each shot.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="bar">
+  <h1>Shot Lab</h1>
+  <nav aria-label="Main">
+    <a href="#analyse"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.500" y="6" width="13" height="12" rx="2"/><path d="M15.500 11l6-3.500v9l-6-3.500"/></svg>Analyse</a>
+    <a href="#log"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>Log</a>
+    <a href="#shots"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg><span>Shots <span id="shotCount"></span></span></a>
+    <a href="#court"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3zM9 4v8h6V4"/><path d="M9 12a3 3 0 0 0 6 0"/></svg>Court</a>
+    <a href="#insights"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V11M12 20V4M20 20v-6"/></svg>Insights</a>
+  </nav>
+  </div>
+</header>
+
+<main>
+  <section id="view-analyse">
+    <div class="two">
+    <div class="card">
+      <h2>Set up the shot</h2>
+      <div class="fields">
+        <label>Camera view
+          <select id="view">
+            <option value="side">Side on</option>
+            <option value="front">Facing you</option>
+          </select>
+        </label>
+        <label>Shooting hand
+          <select id="hand"><option value="right">Right</option><option value="left">Left</option></select>
+        </label>
+        <label>Shooting from <select id="zone"></select></label>
+        <label>Fatigue
+          <select id="fatigue"><option value="fresh">Fresh</option><option value="moderate">Moderate</option><option value="tired">Tired</option></select>
+        </label>
+        <label>Pressure
+          <select id="pressure"><option value="none">None</option><option value="some">Timed, contested or game-like</option></select>
+        </label>
+        <label>Session date <input type="date" id="session"></label>
+      </div>
+      <details id="spotPicker">
+        <summary>Pick the spot on a court</summary>
+        <p class="muted">Seen facing the basket, so left is your left. If you move around in one video, you can change the spot for each shot afterwards.</p>
+        <div id="pickCourt"></div>
+      </details>
+    </div>
+
+    <div>
+    <div class="card">
+      <h2>Add a video</h2>
+      <p>Film one shot or a run of shots, up to 10 minutes. You can pick several files at once.</p>
+      <input type="file" id="files" aria-label="Choose videos" accept="video/*,.mov" multiple>
+      <details id="guide">
+        <summary>How to film with an iPhone 13 Pro</summary>
+        <p><strong>Once, in Settings &gt; Camera</strong></p>
+        <ul>
+          <li>Record Video: <strong>1080p HD at 60 fps</strong>. 4K gives bigger files and slower analysis with little gain here.</li>
+          <li>Record Video: turn <strong>HDR Video off</strong>, <strong>Auto FPS off</strong> and <strong>Lock Camera on</strong>, so colour, frame rate and lens stay the same.</li>
+          <li>Formats: <strong>Most Compatible</strong> if you will also upload from a laptop.</li>
+        </ul>
+        <p><strong>Each session</strong></p>
+        <ul>
+          <li>Phone <strong>upright</strong> on a tripod at about waist to chest height, level, square to your shooting-hand side.</li>
+          <li>Use the <strong>1×</strong> lens from about 4 to 5 metres. If you have the space, 3× from about 10 metres distorts less. Avoid 0.5×, which bends the edges.</li>
+          <li>Do a practice jump: your raised hand and feet should both stay in frame.</li>
+          <li>Stand <strong>nearer the edge furthest from the basket</strong>, with space above you, so the ball stays in frame as it climbs. That is what gives your release angle. Keep the phone level: any tilt changes that angle by the same amount.</li>
+          <li>Touch and hold on yourself until AE/AF Lock appears. Film in good light, because blur hides the wrist and elbow.</li>
+          <li>Use <strong>Video, not Slo-mo or Cinematic</strong>. Slo-mo can change speed partway through, which breaks timing.</li>
+          <li>Mark the tripod's spot and use the same lens each time, so sessions can be compared.</li>
+        </ul>
+        <p><strong>Uploading</strong>: if the app reports a lower frame rate or resolution than you filmed, save the clip to Files and choose it from there. Keep this page open with the screen on while it works.</p>
+      </details>
+      <p class="muted">Only you should be in shot. Your video is processed on this device and is not uploaded or saved.</p>
+      <details>
+        <summary>My clip is already in slow motion</summary>
+        <label>Slowed down by
+          <select id="slow"><option value="1">Not slowed</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+        </label>
+      </details>
+      <div id="progress" hidden>
+        <progress id="bar" max="1" value="0"></progress>
+        <span id="progressText"></span>
+        <button id="cancel">Cancel</button>
+      </div>
+      <p id="message" role="status"></p>
+    </div>
+
+    <div class="card">
+      <h2>Go live</h2>
+      <p>Point a camera at yourself and shoot. Each shot is spotted, measured and called out a few seconds later. Uses the same shot set-up.</p>
+      <div class="fields">
+        <label>Measure to call out <select id="liveMeasure"></select></label>
+        <label>Camera <select id="liveCamera"><option value="environment">Back</option><option value="user">Front or webcam</option></select></label>
+      </div>
+      <div class="row"><button id="liveStart" class="primary">Start live mode</button><span id="liveStatus" role="status"></span></div>
+      <div id="livePanel" hidden>
+        <p id="liveSeen" role="status"></p>
+        <div id="liveView"><video id="liveVideo" muted playsinline></video><canvas id="liveSkeleton"></canvas></div>
+        <div id="liveValue"></div>
+        <p id="liveNote" role="status">No shots yet.</p>
+        <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say it aloud</label>
+        <button id="liveStop">Stop</button>
+      </div>
+      <details>
+        <summary>Tips for live mode</summary>
+        <ul>
+          <li>On an iPhone, open this page in <strong>Safari</strong>. The Claude app does not allow the camera.</li>
+          <li>Put the phone upright and level, about waist to chest height and 4 to 5 metres away. <strong>Your feet must be in the picture</strong>, with space above your head for your raised arm.</li>
+          <li>Stand so your <strong>shooting-hand side faces the camera</strong>, nearer the edge furthest from the basket.</li>
+          <li>Wait for “Whole body in view” before your first shot. If it says something else, fix that first.</li>
+          <li>Hold your follow-through, and leave about ten seconds between shots so each one can be read.</li>
+          <li>Set Auto-Lock to Never for the session, plug in if you can, and keep this page open.</li>
+          <li>Filming at 60 fps and uploading is still finer for timing. Video from live mode stays on this device and is not saved.</li>
+        </ul>
+      </details>
+    </div>
+
+    </div>
+    </div>
+    <div id="results"></div>
+  </section>
+
+  <section id="view-log" hidden></section>
+  <section id="view-shots" hidden></section>
+  <section id="view-court" hidden></section>
+  <section id="view-insights" hidden></section>
+</main>
+<footer><p id="storeStatus" class="muted">Connecting to storage…</p></footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>
