@@ -26,6 +26,6 @@ Then open http://localhost:8000. On a phone the camera needs HTTPS, for example 
 | `live.js`, `tracker-worker.js` | Live camera mode |
 | `court.js`, `evidence.js` | Court map; research behind the feedback |
 | `vendor/` | MediaPipe Tasks Vision and its models (Apache 2.0) |
-| `fonts/` | Big Shoulders Display and Instrument Sans (SIL Open Font License) |
+| `fonts/` | Barlow Condensed, Inter and JetBrains Mono (SIL Open Font License) |
 
 Measurements are estimates from a single camera and have not been validated against motion capture.
