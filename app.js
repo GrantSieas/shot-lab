@@ -540,14 +540,12 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
       dirty();
     } }, d[0].toUpperCase() + d.slice(1))));
   const pickDir = (d) => { record.missDir = d; for (const b of missRow.querySelectorAll('button')) b.classList.toggle('on', b.dataset.dir === d); };
-  // A traced miss that was clearly long or short says so itself. It can still be changed.
-  const guessDir = () => { if (record.result === 'miss' && !record.missDir && Math.abs(flight?.landing ?? 0) >= 0.12) pickDir(flight.landing > 0 ? 'long' : 'short'); };
   const mark = (r) => {
     record.result = r;
     resultButtons.forEach((b, i) => b.classList.toggle('on', ['make', 'miss'][i] === r));
     missRow.hidden = r !== 'miss';
     if (r === 'make') pickDir('');
-    guessDir(); if (flight && !playing) show(current);
+    if (flight && !playing) show(current);
     saveButton.disabled = false;
     dirty(); card.shot.changed?.();
   };
@@ -602,7 +600,7 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
     flightBox.replaceChildren(h('div', { class: 'tiles' }, tile('Entry angle', `${Math.round(f.entry)}°`, 'into the hoop'), tile('Peak', `${f.peak.toFixed(1)} m`, 'above the rim'), tile('Landed', cm < 3 ? 'Centre' : `${cm} cm`, cm < 3 ? 'of the rim' : f.landing > 0 ? 'long' : 'short')),
       video.requestVideoFrameCallback ? h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => play(1) }, 'Play shot'), h('button', { onclick: () => play(0.35) }, 'Slow replay')) : '');
     explain.textContent = 'The green trail is the traced flight. Check that it sits on the ball, and that the release frame is right. If not, scrub to the right frame and set it.';
-    guessDir(); update(); show(Math.max(first, Math.min(final, frames.findIndex((x) => x.t >= f.t0 + f.hit))));
+    update(); show(Math.max(first, Math.min(final, frames.findIndex((x) => x.t >= f.t0 + f.hit))));
   }
 
   const card = h('div', { class: 'card shot' },
