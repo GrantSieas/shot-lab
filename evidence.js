@@ -6,6 +6,7 @@ export const SOURCES = {
   pros: { name: 'Cabarkapa et al., 2022, 10 professionals', url: PMC('PMC9590067') },
   threes: { name: 'Cabarkapa et al., 2026, 24 players', url: PMC('PMC12935449') },
   freeThrows: { name: 'Cabarkapa et al., 2023, 34 players', url: PMC('PMC10436204') },
+  cues: { name: 'Luo et al., 2025, 30 players', url: PMC('PMC12517065') },
   release: { name: 'Amaro et al., 2025, 18 players', url: PMC('PMC12641682') },
 };
 
@@ -15,15 +16,15 @@ export const TYPICAL = { ft: { knee: [122, 9] }, mid: { knee: [117, 7] }, three:
 const OWN = 'Your own data only: no good research on this measure.';
 // [try this if your makes are higher, if your makes are lower, evidence, source]
 const FORM = {
-  kneeDip: ['Dip a little less, and keep the rhythm smooth.', 'Sink a little deeper before you go up.', 'Mixed: studies disagree on how much knee bend matters.', 'threes'],
-  elbowSet: ['Keep the ball slightly further from you at the set point.', 'Bring the ball a little closer at the set point.', 'Weak: studies disagree, and this app reads elbows only roughly.', 'pros'],
-  elbowExt: ['Finish with a straighter arm.', 'Finish relaxed, without locking the arm.', 'Weak: this app reads elbows only roughly.', 'freeThrows'],
-  armElev: ['Finish with your upper arm higher.', 'Finish with your upper arm slightly lower.', OWN],
+  kneeDip: ['Stay a little taller. Dip just enough to feel springy.', 'Sit a little deeper, then ride your legs up through the shot.', 'Mixed: studies disagree on how much knee bend matters.', 'threes'],
+  elbowSet: ['Give the ball a little more room in front of you before you push.', 'Bring the ball in a little closer before you push.', 'Weak: studies disagree, and this app reads elbows only roughly.', 'pros'],
+  elbowExt: ['Reach all the way out, as if you could drop your hand in the rim.', 'Finish relaxed, without locking the arm.', 'Weak: this app reads elbows only roughly.', 'freeThrows'],
+  armElev: ['Finish tall, reaching up over the rim.', 'Finish reaching out toward the rim rather than straight up.', OWN],
   trunkLean: ['Let your body stay a touch further forward at release.', 'Stay more upright at release.', 'Limited: better free-throw shooters leaned forward less in one study.', 'freeThrows'],
   releaseHeight: ['Release higher, at the top of your reach.', 'Do not force extra height. Release where it feels natural.', 'Mixed: makes were slightly higher in one study and slightly lower in another.', 'release'],
-  releaseAngle: ['Put a little more arc on the ball.', 'Flatten the arc slightly.', 'Weak: a 2025 study found no angle difference between makes and misses.', 'release'],
-  entryAngle: ['Put a little more arc on the ball.', 'Flatten the arc slightly.', OWN],
-  arcPeak: ['Send the ball a little higher.', 'Keep the ball a little lower.', OWN],
+  releaseAngle: ['Send the ball up and over a tall defender.', 'Send the ball on a slightly lower line to the rim.', 'Weak: a 2025 study found no angle difference between makes and misses.', 'release'],
+  entryAngle: ['Picture the ball dropping into the hoop from above.', 'Send the ball on a slightly lower line to the rim.', OWN],
+  arcPeak: ['Send the ball up and over a tall defender.', 'Send the ball on a slightly lower line to the rim.', OWN],
   dipToRelease: ['Take a little more time from dip to release.', 'Move from dip to release a little quicker.', OWN],
   drift: ['Let your jump carry you slightly forward.', 'Land closer to where you took off.', OWN],
   followHold: ['Hold your follow-through until the ball reaches the rim.', 'Let your follow-through relax sooner.', OWN],

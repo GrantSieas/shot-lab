@@ -135,11 +135,11 @@ function unrepeat(pts, refit, before, frame) {
 // tracks: [{ t0, pts, path, hoop }] from followBall and watchRim. Returns one flight or null
 // for each: { t0, line, top, hit, entry, peak, landing }. Flights that do not behave like a
 // thrown ball are refused.
-export function workOut(tracks, W, H, frame = 1 / 30) {
+export function workOut(tracks, W, H, frame = 1 / 30, guess = {}) {
   const clean = tracks.map((k) => k.pts.filter((p) => p.p >= 0.35 && p.u > 0.02 && Math.hypot(p.x - k.hoop.x, p.y - k.hoop.y) > k.hoop.r * 1.5).map((p) => ({ ...p, late: 0 })));
   const ok = tracks.map((_, i) => i).filter((i) => clean[i].length >= 8 && clean[i].at(-1).u - clean[i][0].u > 0.4), out = tracks.map(() => null), GOOD = 1;
   if (!ok.length) return out;
-  const run = (list, o) => fitThrows(list.map((i) => clean[i]), list.map((i) => tracks[i].hoop), W, H, o);
+  const run = (list, o) => fitThrows(list.map((i) => clean[i]), list.map((i) => tracks[i].hoop), W, H, { ...guess, ...o });
   // the camera is worked out from up to eight shots that fit well, then every shot is placed with it
   let first = ok.slice(0, 8), { camera, throws } = run(first); const well = first.filter((_, n) => throws[n]?.off < GOOD);
   if (well.length && well.length < first.length) ({ camera } = run(first = well));

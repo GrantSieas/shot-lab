@@ -231,7 +231,7 @@ body.live { overflow: hidden; }
 #liveRead { background: #191924ed; color: #fff; display: flex; align-items: center; gap: 14px; text-align: left; } #liveRead:not(:has(#liveValue:not(:empty), #liveNote:not(:empty))) { display: none; }
 [data-mode=manual] .fix + #liveRead { display: none; }
 #liveValue { font: 800 clamp(58px, 8vw, 104px)/.88 var(--display); color: var(--lime); } #liveValue:empty, #liveSpeed:empty { display: none; }
-#liveNote { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.3; max-width: 150px; } #liveSpeed { margin: 4px 0 0; font-size: 12px; color: #bbb7cf; max-width: 150px; line-height: 1.3; }
+#liveNote { margin: 0; font-size: 22px; font-weight: 700; line-height: 1.2; max-width: 300px; } #liveSpeed { margin: 4px 0 0; font-size: 12px; color: #bbb7cf; max-width: 300px; line-height: 1.3; }
 #liveRec { position: absolute; z-index: 2; right: calc(28px + env(safe-area-inset-right)); top: 50%; transform: translateY(-50%); display: grid; justify-items: center; gap: 8px; background: none !important; padding: 0; }
 #liveRec i { width: 76px; height: 76px; border-radius: 50%; border: 5px solid #fff; background: radial-gradient(circle, #ff5a3c 0 27px, #19192466 28px); } #liveRec.on i { background: conic-gradient(#ff5a3c 0 0) center / 28px 28px no-repeat, #19192499; }
 #liveRec span { background: #191924e0; border-radius: 99px; padding: 4px 12px; font-size: 15px; }
@@ -247,8 +247,49 @@ body.live { overflow: hidden; }
 }
 @media (max-height: 340px) { #liveSignal span, #liveSpeed { display: none; } }
 
+/* The scoreboard: one word and the count, each state with its own pattern as well as colour. */
+#boardBack { display: none; position: absolute; inset: 0; } #livePanel[data-signal=wait]::after { border-style: dashed; }
+.wide:not([data-mode=aim]) #boardBack { display: block; background: var(--ink); } .wide:not([data-mode=aim])::after { display: none; }
+.wide:not([data-mode=aim]) { --on: #fff; }
+#livePanel.wide:not([data-mode=aim]) #liveCount .pop { background: none !important; color: var(--on) !important; }
+.wide[data-signal=shoot]:not([data-mode=aim]) { --on: var(--ink); } .wide[data-signal=shoot]:not([data-mode=aim]) #boardBack { background: var(--lime); }
+.wide[data-signal=hold]:not([data-mode=aim]) #boardBack { border: 24px solid var(--orange); }
+.wide[data-signal=wait]:not([data-mode=aim]) { --on: var(--ink); } .wide[data-signal=wait]:not([data-mode=aim]) #boardBack { background: repeating-linear-gradient(45deg, #dbd1ff 0 34px, #bfb0f6 34px 68px); }
+.wide[data-signal=fix]:not([data-mode=aim]) { --on: var(--ink); } .wide[data-signal=fix]:not([data-mode=aim]) #boardBack { background: var(--peach); border: 16px dashed var(--ink); }
+.wide[data-signal=make]:not([data-mode=aim]) { --on: var(--lime); } .wide[data-signal=miss]:not([data-mode=aim]) { --on: var(--ink); } .wide[data-signal=miss]:not([data-mode=aim]) #boardBack { background: #fff; }
+.wide:not([data-mode=aim]) :is(#liveRead, #frameChecks, #liveEdge, #liveSignal span) { display: none !important; }
+.wide:not([data-mode=aim]) #liveFoot { inset: 22vh 0 14vh; transform: none; width: auto; max-width: none; display: grid; place-items: center; }
+.wide:not([data-mode=aim]) #liveSignal { background: none; color: var(--on); padding: 0; min-width: 0; } .wide:not([data-mode=aim]) #liveSignal svg { display: none; }
+#livePanel.wide:not([data-mode=aim]) #liveSignal strong { font-size: min(calc(190vw / max(var(--letters, 5), 4.6)), 56vh); line-height: .82; white-space: nowrap; }
+#livePanel.wide[data-signal=fix]:not([data-mode=aim]) #liveSignal strong { white-space: normal; text-wrap: balance; font-size: min(17vw, 34vh); padding: 0 28px; }
+.wide:not([data-mode=aim]) #liveTop { display: block; inset: calc(32px + env(safe-area-inset-top)) calc(40px + env(safe-area-inset-right)) auto calc(40px + env(safe-area-inset-left)); }
+.wide:not([data-mode=aim]) #liveCount { background: none; justify-self: stretch; justify-content: space-between; align-items: start; overflow: visible; }
+.wide:not([data-mode=aim]) #liveCount > * { padding: 0; font-size: 0; gap: .12em; border: 0 !important; color: var(--on) !important; } .wide:not([data-mode=aim]) #liveCount > *::before { content: '✓'; font: 800 min(15vw, 18vh)/1 system-ui, sans-serif; } .wide:not([data-mode=aim]) #liveCount [data-count=miss]::before { content: '✕'; } .wide:not([data-mode=aim]) #liveCount [data-count=unsure]::before { content: '?'; }
+.wide:not([data-mode=aim]) #liveCount b { font-size: min(21vw, 27vh); line-height: .85; color: var(--on) !important; } .wide:not([data-mode=aim]) #liveCount > [data-count=unsure] { order: 0; } .wide:not([data-mode=aim]) #liveCount [data-count=miss] { order: 1; } .wide:not([data-mode=aim]) #liveCount [data-count=unsure] b, .wide:not([data-mode=aim]) #liveCount [data-count=unsure]::before { font-size: min(11vw, 14vh); }
+.wide:not([data-mode=aim]) .end { position: fixed; bottom: calc(18px + env(safe-area-inset-bottom)); left: calc(24px + env(safe-area-inset-left)); } .wide:not([data-mode=aim]) .end.right { left: 50%; transform: translateX(-50%); width: max-content; }
+.wide[data-signal=shoot] #liveTaps button.go { background: #fff; color: var(--ink); box-shadow: 0 0 0 2px var(--ink); }
+.wide #liveStop, .wide .end button, .wide #liveTaps button { box-shadow: 0 0 0 2px #ffffff90; }
+#livePanel.wide:not([data-mode=aim]) #liveRec { top: auto; right: calc(24px + env(safe-area-inset-right)); bottom: calc(14px + env(safe-area-inset-bottom)); transform: none; display: flex; align-items: center; } .wide:not([data-mode=aim]) #liveRec i { width: 54px; height: 54px; background-color: var(--ink); }
+#livePanel.wide:not([data-mode=aim]) #liveTip { top: calc(32px + env(safe-area-inset-top)); bottom: auto; max-width: 42vw; }
+#livePanel.wide[data-mode=manual] #liveTaps { bottom: calc(82px + env(safe-area-inset-bottom)); left: 24px; right: 24px; display: flex; justify-content: space-between; pointer-events: none; } .wide[data-mode=manual] #liveTaps button { pointer-events: auto; }
+#boardSwap { border-radius: 99px; } [data-mode=aim] #boardSwap { display: none; }
+#livePause { position: absolute; inset: 0; z-index: 5; background: var(--lav); color: var(--ink); display: grid; align-content: center; justify-items: start; gap: 8px; padding: 28px max(28px, 8vw); } #livePause h2 { font: 800 clamp(44px, 9vw, 80px)/.95 var(--display); margin: 0; } #livePause p { font-size: 18px; } #livePause button { min-height: 60px; font-size: 19px; } #livePause button:not(.go) { background: #fff; color: var(--ink); } #livePanel #livePause button.go { background: var(--ink); color: #fff; }
+@media (orientation: portrait) { #livePanel:not(.wide) .end.right { flex-wrap: wrap; } .wide:not([data-mode=aim]) .end.right { top: calc(150px + env(safe-area-inset-top)); bottom: auto; } .wide:not([data-mode=aim]) .end { left: calc(34px + env(safe-area-inset-left)); bottom: calc(34px + env(safe-area-inset-bottom)); } #livePanel.wide:not([data-mode=aim]) #liveRec { right: 34px; bottom: 30px; } #livePanel.wide[data-mode=manual] #liveTaps { left: 34px; right: 34px; bottom: calc(100px + env(safe-area-inset-bottom)); } #livePanel.wide:not([data-mode=aim]) #liveTip { top: auto; bottom: calc(196px + env(safe-area-inset-bottom)); max-width: 80vw; } }
+
+/* Long answers, so these two get the full width on a phone. */
+@media (max-width: 820px) { .fields label:has(#liveCamera), .fields label:has(#liveMeasure) { grid-column: 1 / -1; } }
+
+/* ---------- feedback in plain words ---------- */
+.read { background: var(--lav); color: var(--ink); border-radius: 20px; padding: 16px 18px; margin: 14px 0; } .read p { font-size: 17px; margin: 6px 0 0; } .read .muted { font-size: 15px; color: #4b4860; }
+.take { background: var(--lime); color: var(--ink); border-radius: 22px; padding: 20px; margin: 14px 0 22px; } #recap .take h2, .take h2 { font: 800 clamp(38px, 9vw, 58px)/.98 var(--display); text-transform: none; letter-spacing: 0; margin: 0 0 10px; }
+.take p { font-size: 17px; } .take .cue { font-size: 21px; font-weight: 700; line-height: 1.3; } .take details p { font-size: 16px; font-weight: 400; } .take a { color: inherit; } .take details { border-color: #19192440; }
+.take button, #recap .take button { background: var(--ink); color: #fff; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; max-width: 460px; } .pair:empty { display: none; } .pair figure { margin: 8px 0; } .pair canvas { width: 100%; height: auto; max-height: none; border-radius: 14px; } .pair figcaption { font-weight: 700; margin-top: 4px; }
+.arcs ul { list-style: none; padding: 0; margin: 12px 0; display: grid; gap: 8px; } .arcs li { padding-left: 28px; position: relative; margin: 0; } .arcs li::before { content: ''; position: absolute; left: 0; top: 9px; width: 18px; height: 7px; border-radius: 4px; background: #2fe36a; } .arcs li.miss::before { background: #ff8654; }
+.data { background: var(--soft); border-radius: 22px; padding: 18px 20px; } #offline button { margin-left: 6px; }
+
 /* ---------- the ball's flight ---------- */
-.flight { margin: 12px 0; } .flight .tiles { display: grid; grid-template-columns: repeat(3, 1fr); background: var(--ink); color: #fff; border-radius: 22px; padding: 12px 6px; } .flight .tiles > div { padding: 0 12px; min-width: 0; } .flight .tiles > div + div { border-left: 2px solid #3b394f; }
+.flight { margin: 12px 0; } .flight .tiles { display: grid; grid-template-columns: repeat(2, 1fr); background: var(--ink); color: #fff; border-radius: 22px; padding: 12px 6px; } .flight .tiles > div { padding: 0 12px; min-width: 0; } .flight .tiles > div + div { border-left: 2px solid #3b394f; }
 .flight small, .flight .tiles span { display: block; font-size: 13px; font-weight: 600; line-height: 1.3; } .flight small { color: #bbb7cf; } .flight b { display: block; font: 800 clamp(38px, 10vw, 54px)/1 var(--display); white-space: nowrap; }
 .flight.playing .primary { opacity: .6; }
 .mark { background: var(--lav); color: var(--ink); border-radius: 24px; padding: 20px; margin: 0 0 32px; } .mark h3 { margin-top: 0; } .mark canvas { touch-action: none; cursor: crosshair; } .mark .row button:not(.primary) { background: #fff; color: var(--ink); min-width: 50px; } .mark .row .primary { background: var(--ink); color: #fff; }

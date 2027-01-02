@@ -15,7 +15,8 @@ Then open http://localhost:8000. On a phone the camera needs HTTPS, for example 
 ## Your data
 
 - Video is processed on the device and never uploaded. A recorded session is kept only while the page is open, unless you tap Save video.
-- Shots are saved in that browser only when the app is hosted here, so a phone and a laptop keep separate records. Use Export CSV on the Shots tab to back them up.
+- Shots are saved in that browser only when the app is hosted here, so a phone and a laptop keep separate records. Use Back up now on the Shots tab, and Bring shots back to restore them. A restore never overwrites or repeats a shot.
+- After one visit online the app opens without signal. It keeps about 43 MB on the device.
 
 ## Files
 
@@ -26,6 +27,9 @@ Then open http://localhost:8000. On a phone the camera needs HTTPS, for example 
 | `live.js`, `tracker-worker.js` | Full-screen live camera mode |
 | `flight.js` | Follows the ball to the hoop, works out the arc, and draws the trail |
 | `rim.js` | Counts makes and misses from the picture around the hoop |
+| `words.js` | Turns the measurements into plain-language feedback |
+| `backup.js` | Backup and restore |
+| `sw.js`, `stamp.mjs` | Offline copy. Run `node stamp.mjs .` after changing any file, or visitors will not get the update |
 | `court.js`, `evidence.js` | Court map; research behind the feedback |
 | `vendor/` | MediaPipe Tasks Vision and its models (Apache 2.0) |
 | `fonts/` | Barlow Condensed, Inter and JetBrains Mono (SIL Open Font License) |

@@ -105,12 +105,13 @@
 
     <div class="card" id="liveCard">
       <h2>Go live</h2>
-      <p>The camera fills the screen. Each shot is measured and called out, and makes and misses are counted as you shoot. Record the session to have it analysed when you finish.</p>
+      <p>The camera fills the screen. Each shot is read, and makes and misses are counted as you shoot. Record the session to have it analysed when you finish.</p>
       <div class="fields">
-        <label>Measure to call out <select id="liveMeasure"></select></label>
-        <label>Camera <select id="liveCamera"><option value="environment">Back</option><option value="user">Front or webcam</option></select></label>
+        <label>What to compare live <select id="liveMeasure"></select></label>
+        <label>Who needs to see the screen? <select id="liveCamera"><option value="environment">Someone filming me (back camera)</option><option value="user">Me, shooting alone (front camera)</option></select></label>
       </div>
-      <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say each shot's number aloud</label>
+      <p class="muted">The back camera points the screen away from you. The front camera turns the screen into a scoreboard you can read from the court, but it is less tested. Pick one and stay with it, so sessions can be compared.</p>
+      <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say how each shot compared with your makes</label>
       <label class="check"><input type="checkbox" id="liveSound" checked> Beep when ready for the next shot</label>
       <div class="row"><button id="liveStart" class="primary">Open the camera</button><span id="liveStatus" role="status"></span></div>
       <details>
@@ -123,6 +124,7 @@
           <li><strong>Framing is shown, not spoken.</strong> Corners follow your body: lime is good, orange needs fixing. A striped edge marks where you are cut off, and the big word says what to do. The camera sees slightly more than the screen shows.</li>
           <li>The coloured edge is the signal. <strong>Shoot</strong>: ready. <strong>Hold</strong>: it saw your shot, so keep your arm up. <strong>Wait</strong>: it is reading it. Two rising beeps mean ready again; your phone must not be on silent.</li>
           <li>The count can be wrong, most likely on rim-outs or a ball that drops just in front of the net. Tap <strong>Made</strong> or <strong>Missed</strong> to correct the last shot. Shots it cannot judge are kept for you to settle at the end.</li>
+          <li><strong>If a call comes in</strong> or the screen locks, the session pauses and keeps its shots. Tap Carry on, and check the ring is still on the rim.</li>
           <li>Recordings stop at 10 minutes. The video stays on this device; save it from the recap if you want to keep it.</li>
           <li>Set Auto-Lock to Never for the session, plug in if you can, and keep this page open until the analysis is done.</li>
           <li>Ball release angle takes several seconds longer than the others, because the ball has to be followed too.</li>
@@ -136,11 +138,12 @@
     <div id="livePanel" role="dialog" aria-label="Live camera" hidden>
       <div id="liveView"><video id="liveVideo" muted playsinline></video><canvas id="liveSkeleton"></canvas>
         <svg id="liveOver" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><path id="bodyBox" hidden></path><ellipse id="ring" hidden></ellipse></svg></div>
+      <i id="boardBack" aria-hidden="true"></i>
       <div id="liveTop">
         <div class="end"><button id="liveStop" aria-label="Close the camera"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button><span id="recTime" hidden></span></div>
         <div id="liveCount" role="group" aria-label="Tap to correct the last shot">
           <button data-count="make"><b>0</b> Made</button><button data-count="miss"><b>0</b> Missed</button><span data-count="unsure" hidden><b>0</b> Unsure</span></div>
-        <div class="end right"><button id="hoopAgain" hidden>Hoop</button></div>
+        <div class="end right"><button id="boardSwap">Scoreboard</button><button id="hoopAgain" hidden>Hoop</button></div>
       </div>
       <i id="liveEdge" aria-hidden="true"></i>
       <ul id="frameChecks" aria-label="Framing"><li data-check="head">Head room</li><li data-check="feet">Feet</li><li data-check="size">Distance</li><li data-check="sides">Sides</li></ul>
@@ -152,6 +155,7 @@
         <div id="liveRead"><div id="liveValue"></div><div><p id="liveNote" role="status"></p><p id="liveSpeed"></p></div></div>
       </div>
       <div id="liveTaps" hidden><button data-count="miss">Miss</button><button data-count="make" class="go">Make</button></div>
+      <div id="livePause" hidden><h2 id="pauseHead" role="status"></h2><p id="pauseText"></p><div class="row"><button id="pauseGo" class="go">Carry on</button><button id="pauseEnd">Finish</button></div></div>
       <button id="liveRec" hidden><i></i><span>Record</span></button>
     </div>
     <div id="recap" hidden></div>
@@ -163,7 +167,7 @@
   <section id="view-court" hidden></section>
   <section id="view-insights" hidden></section>
 </main>
-<footer><p id="storeStatus" class="muted">Connecting to storage…</p></footer>
+<footer><p id="storeStatus" class="muted">Connecting to storage…</p><p id="offline" class="muted" role="status"></p></footer>
 <script type="module" src="app.js"></script>
 </body>
 </html>

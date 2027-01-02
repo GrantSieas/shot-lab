@@ -6,6 +6,8 @@ import { startLive } from './live.js';
 import { EYE } from './rim.js';
 import { followBall, watchRim, workOut, paintFlight, paintAll } from './flight.js';
 import { formAdvice, SOURCES, TYPICAL } from './evidence.js';
+import { readShot, readSession, landed, arc, seen, moment } from './words.js';
+import { pack, unpack, countShots } from './backup.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -82,7 +84,8 @@ function useLocal(note) {
     docs = next; take(docs); refresh();
   };
   take(docs);
-  store.save = async (s) => change([...docs.filter((x) => x.id !== s.id), s]);
+  store.save = async (s) => { change([...docs.filter((x) => x.id !== s.id), s]); navigator.storage?.persist?.().catch(() => {}); }; // asks the browser not to clear them
+  store.saveAll = async (list) => change([...docs, ...list]);
   store.remove = async (id) => change(docs.filter((x) => x.id !== id));
   $('storeStatus').textContent = note;
   refresh();
@@ -100,6 +103,7 @@ const ready = (async () => {
     try { pending = { ...JSON.parse(localStorage.getItem(pendingKey) || '{}'), ...pending }; } catch { /* nothing waiting */ }
     if (Object.keys(pending).length) { take(raw); setTimeout(sendPending); }
     store.save = (s) => col.doc(s.id).set(s);
+    store.saveAll = async (list) => { for (const s of list) await col.doc(s.id).set(s); };
     store.remove = (id) => col.doc(id).delete();
     col.onSnapshot((snap) => {
       take(snap.docs.map((d) => d.data()));
@@ -107,7 +111,7 @@ const ready = (async () => {
       refresh();
     }, () => { $('storeStatus').textContent = 'Could not load your saved shots. Check your connection and reload.'; });
   } catch {
-    useLocal('Shots are saved in this browser only. Export a CSV to back them up.');
+    useLocal('Your shots are saved in this browser only. Back them up in the Shots tab.');
   }
 })();
 
@@ -336,7 +340,7 @@ function draw(canvas, video, frame, hand, ball, flight, result) {
   if (flight && frame) paintFlight(canvas, video, flight, frame.t - flight.t0, k, result);
 }
 
-function skeleton(canvas, points, k, hand) {
+function skeleton(canvas, points, k, hand, label = true) {
   const ctx = canvas.getContext('2d');
   const lm = points.map((p) => ({ x: p.x * k, y: p.y * k, v: p.v })), u = Math.max(2, canvas.height / 220);
   ctx.lineWidth = u; ctx.strokeStyle = '#ffffff'; ctx.fillStyle = '#dcfb55';
@@ -349,8 +353,9 @@ function skeleton(canvas, points, k, hand) {
   for (const i of [...arm, 23, 24, 25, 26, 27, 28]) { ctx.beginPath(); ctx.arc(lm[i].x, lm[i].y, u * 1.4, 0, 7); ctx.fill(); }
   const elbow = angle(lm[arm[0]], lm[arm[1]], lm[arm[2]]);
   ctx.font = `600 ${u * 8}px system-ui, sans-serif`; ctx.lineWidth = u * 1.5; ctx.strokeStyle = '#000';
-  const label = `${Math.round(elbow)}°`, x = lm[arm[1]].x + u * 4, y = lm[arm[1]].y;
-  ctx.strokeText(label, x, y); ctx.fillText(label, x, y);
+  if (!label) return;
+  const tag = `${Math.round(elbow)}°`, x = lm[arm[1]].x + u * 4, y = lm[arm[1]].y;
+  ctx.strokeText(tag, x, y); ctx.fillText(tag, x, y);
 }
 
 // ---------- analyse tab ----------
@@ -439,7 +444,7 @@ async function analyse(file, cfg, say, place, known) {
     if (flights.at(-1)?.t0 === data.frames[shot.release].t) flights.at(-1).card = card;
     cards.push(card); place(card);
   }
-  giveFlights(video, data, flights);
+  giveFlights(video, data, flights, cfg.front);
   return { note, problems, video, data, cards };
 }
 
@@ -454,9 +459,9 @@ async function readFlight(video, data, release, hand, hoop, onProgress) {
   });
 }
 // The camera is the same for every shot in a video, so they are worked out together.
-function giveFlights(video, data, tracks) {
+function giveFlights(video, data, tracks, front) {
   const mine = tracks.filter((t) => t.card);
-  workOut(mine, video.videoWidth, video.videoHeight, 1 / (data.fps || 30)).forEach((f, i) => mine[i].card.shot.setFlight(f));
+  workOut(mine, video.videoWidth, video.videoHeight, 1 / (data.fps || 30), front ? { lens: 0.7, lensSd: 0.12 } : {}).forEach((f, i) => mine[i].card.shot.setFlight(f));
 }
 
 // The arm-based release repeats better from shot to shot, so the ball only
@@ -523,6 +528,7 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
     if (cfg.view === 'side') result.metrics.releaseAngle = ball?.angle ?? null;
     if (flight) Object.assign(result.metrics, { entryAngle: flight.entry, arcPeak: flight.peak, landing: flight.landing * 100 });
     record.metrics = result.metrics; record.quality = Math.round(result.quality * 100) / 100;
+    readout();
     metricsBox.replaceChildren(
       result.problem ? h('p', { class: 'warn' }, trackingAdvice(result.problem, cfg.hand, cfg.view)) : '',
       h('table', {}, h('tbody', {}, METRICS[cfg.view].filter((def) => !def.traced || flight).map((def) => h('tr', {},
@@ -530,6 +536,14 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
         h('td', { class: 'num' }, fmt(def, result.metrics[def.key])))))));
   }
 
+  // What happened, in words. The table of numbers sits underneath, closed.
+  const readBox = h('div', { class: 'read' });
+  function readout() {
+    if (!result) return;
+    const makes = store.shots.filter((s) => s.result === 'make' && s.view === cfg.view && s.hand === cfg.hand && s.type === record.type && s.id !== record.id);
+    const said = result.problem ? { happened: flight ? [landed(flight.landing).say, arc(flight.entry).say] : [], body: '', note: 'Your body was not clear enough on this shot to compare it.' } : readShot({ result: record.result, flight, metrics: result.metrics, view: cfg.view, makes });
+    readBox.replaceChildren(...[h('h3', {}, record.result === 'make' ? 'It went in' : record.result === 'miss' ? 'It missed' : 'This shot'), said.happened.length ? h('p', {}, said.happened.join(' ')) : '', said.body ? h('p', {}, said.body) : '', said.note ? h('p', { class: 'muted' }, said.note) : ''].filter(Boolean));
+  }
   const jump = (name, key) => h('button', { onclick: () => show(result.phases[key]) }, name);
   const step = (name, d) => h('button', { onclick: () => show(Math.max(first, Math.min(final, current + d))) }, name);
   slider.addEventListener('input', () => show(Number(slider.value)));
@@ -546,19 +560,19 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
     missRow.hidden = r !== 'miss';
     if (r === 'make') pickDir('');
     if (flight && !playing) show(current);
-    saveButton.disabled = false;
+    saveButton.disabled = false; readout();
     dirty(); card.shot.changed?.();
   };
   const resultButtons = ['make', 'miss'].map((r) => h('button', { class: r, onclick: () => mark(r) }, icon(MARK[r]), r === 'make' ? 'Make' : 'Miss'));
   const save = async () => {
     saveButton.disabled = true; saveState.textContent = 'Saving…';
-    try { await ready; await store.save({ ...record }); saved = true; saveState.textContent = 'Saved.'; saveButton.textContent = 'Update'; }
+    try { await ready; await store.save({ ...record }); saved = true; keepDraft(session); saveState.textContent = 'Saved.'; saveButton.textContent = 'Update'; }
     catch { saveState.textContent = 'Could not save. Try again.'; saveButton.disabled = false; }
     card.shot.changed?.();
   };
   const saveButton = h('button', { class: 'primary', disabled: true, onclick: save }, 'Save shot');
   // Moving to a new spot mid-video usually means the later shots moved too.
-  const setSpot = (id) => { record.zone = id; record.type = area(id).type; spot.value = id; dirty(); };
+  const setSpot = (id) => { record.zone = id; record.type = area(id).type; spot.value = id; readout(); dirty(); };
   const spot = h('select', { onchange: () => { setSpot(spot.value); for (const later of video.spots.slice(index + 1)) later(spot.value); } },
     AREAS.map((a) => h('option', { value: a.id, selected: a.id === cfg.zone }, a.label)));
   (video.spots ??= [])[index] = (id) => { if (!saved) setSpot(id); };
@@ -595,17 +609,26 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
   }
   function setFlight(f) {
     flight = f; if (!f) { flightBox.hidden = false; flightBox.replaceChildren(h('p', { class: 'muted' }, 'The flight could not be traced clearly on this shot, so there is no trail.')); return; }
-    const cm = Math.round(Math.abs(f.landing) * 100), tile = (name, value, note) => h('div', {}, h('small', {}, name), h('b', {}, value), h('span', {}, note));
+    const cm = Math.round(Math.abs(f.landing) * 100), down = landed(f.landing), tile = (name, value, note) => h('div', {}, h('small', {}, name), h('b', {}, value), h('span', {}, note));
     flightBox.hidden = false;
-    flightBox.replaceChildren(h('div', { class: 'tiles' }, tile('Entry angle', `${Math.round(f.entry)}°`, 'into the hoop'), tile('Peak', `${f.peak.toFixed(1)} m`, 'above the rim'), tile('Landed', cm < 3 ? 'Centre' : `${cm} cm`, cm < 3 ? 'of the rim' : f.landing > 0 ? 'long' : 'short')),
+    flightBox.replaceChildren(h('div', { class: 'tiles' }, tile('Landed', down.short, down.size ? `${down.size}, ${cm} cm` : 'middle of the rim'), tile('Arc', arc(f.entry).short, `came in at ${Math.round(f.entry)}°`)),
       video.requestVideoFrameCallback ? h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => play(1) }, 'Play shot'), h('button', { onclick: () => play(0.35) }, 'Slow replay')) : '');
     explain.textContent = 'The green trail is the traced flight. Check that it sits on the ball, and that the release frame is right. If not, scrub to the right frame and set it.';
     update(); show(Math.max(first, Math.min(final, frames.findIndex((x) => x.t >= f.t0 + f.hit))));
   }
 
+  // The player at one moment of the shot, cropped to the body, for putting two shots side by side.
+  async function picture(key) {
+    const i = result.phases[key], lm = frames[i]?.lm, full = h('canvas'); if (!lm) return null;
+    await takeTurn(video, async () => { await seek(video, times[i]); draw(full, video, null, cfg.hand); if (frames[i].lm) skeleton(full, frames[i].lm, full.width / video.videoWidth, cfg.hand, false); });
+    const k = full.width / video.videoWidth, xs = lm.map((p) => p.x * k), ys = lm.map((p) => p.y * k), tall = (Math.max(...ys) - Math.min(...ys)) * 1.3, wide = tall * 0.8;
+    const x = (Math.max(...xs) + Math.min(...xs)) / 2 - wide / 2, y = Math.min(...ys) - tall * 0.16, c = h('canvas', { width: 320, height: 400, role: 'img', 'aria-label': `The player at the ${key === 'set' ? 'set point' : key}` });
+    const g = c.getContext('2d'); g.fillStyle = '#2c2840'; g.fillRect(0, 0, 320, 400); g.drawImage(full, x, y, wide, tall, 0, 0, 320, 400); return c;
+  }
+
   const card = h('div', { class: 'card shot' },
     h('h3', {}, count > 1 ? `Shot ${index + 1} of ${count}, ${file.name}` : file.name),
-    h('div', { class: 'two' }, h('div', {}, canvas, flightBox, slider,
+    h('div', { class: 'two' }, h('div', {}, canvas, flightBox, readBox, slider,
     h('div', { class: 'row' }, step('Back a frame', -1), step('On a frame', 1), jump('Dip', 'dip'), jump('Set point', 'set'), jump('Release', 'release'),
       h('button', { onclick: () => {
         if (!frames[current].lm) return;
@@ -617,8 +640,8 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
     missRow,
     h('label', {}, count > 1 ? 'Shot from (later unsaved shots in this video follow)' : 'Shot from', spot),
     h('div', { class: 'row' }, saveButton, h('button', { onclick: () => { if (video.stills) video.stills.fill(null); else if (--video.cards === 0) URL.revokeObjectURL(video.src); card.remove(); card.shot.changed?.(); } }, 'Dismiss'), saveState),
-    metricsBox)));
-  card.shot = { mark, save, outcome, setFlight, start: release, get flight() { return flight; }, get result() { return record.result; }, get unsaved() { return record.result && !saveButton.disabled; } };
+    h('details', {}, h('summary', {}, 'The numbers'), metricsBox))));
+  card.shot = { mark, save, outcome, setFlight, start: release, kind: `${cfg.view} ${cfg.hand}`, get record() { return record; }, get busy() { return !result || !!result.problem; }, picture, get flight() { return flight; }, get result() { return record.result; }, get unsaved() { return record.result && !saveButton.disabled; } };
   if (['make', 'miss'].includes(outcome?.result)) mark(outcome.result);
   update();
   await show(release);
@@ -631,7 +654,9 @@ let live = null, session = null, recentLive = [], tipTimer = 0, tapFor = null;
 const panel = $('livePanel'), MAX_RECORDING = 9 * 60 + 55;
 const liveSay = (text, stay) => { $('liveStatus').textContent = $('liveTip').textContent = text; clearTimeout(tipTimer); if (text && !stay) tipTimer = setTimeout(() => { $('liveTip').textContent = ''; }, 7000); };
 
-$('liveStart').addEventListener('click', async () => {
+$('liveStart').addEventListener('click', () => goLive());
+// Opens the camera for a new session, or for one that was paused.
+async function goLive(paused) {
   $('liveStart').disabled = true; liveSay('Asking for the camera…', true);
   // Sound and speech must first be switched on by a tap.
   try { tones ??= new (window.AudioContext ?? window.webkitAudioContext)(); tones.resume(); if (ownVoice) ownVoice.speak(''); } catch { tones = null; }
@@ -639,13 +664,16 @@ $('liveStart').addEventListener('click', async () => {
   try {
     if (!navigator.mediaDevices?.getUserMedia || !HTMLVideoElement.prototype.requestVideoFrameCallback) throw new DOMException('', 'NotAllowedError');
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: $('liveCamera').value }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
-    const video = $('liveVideo'), view = $('view').value, hand = $('hand').value; video.srcObject = stream; await video.play();
-    panel.hidden = false; document.body.classList.add('live'); $('files').disabled = true; $('recap').hidden = true; phase = frameNow = tapFor = null; $('bodyBox').toggleAttribute('hidden', true); drawChecks();
+    const video = $('liveVideo'), view = paused?.view ?? $('view').value, hand = paused?.hand ?? $('hand').value; video.srcObject = stream; await video.play();
+    $('livePause').hidden = true; panel.hidden = false; document.body.classList.add('live'); flash = null; $('files').disabled = true; $('recap').hidden = true; phase = frameNow = tapFor = null; $('bodyBox').toggleAttribute('hidden', true); drawChecks();
     try { panel.requestFullscreen?.()?.catch(() => {}); } catch { /* the page still covers the window */ }
     for (const id of ['liveValue', 'liveNote', 'liveSpeed']) $(id).textContent = '';
     showSignal(); $('liveStop').hidden = false; $('liveRec').hidden = true; $('liveRec').classList.remove('on'); $('liveRec').lastElementChild.textContent = 'Record'; $('recTime').hidden = true;
     cancelled = false;
-    const mine = session = { view, hand, shots: [], hoop: null, size: [video.videoWidth, video.videoHeight], cfg: { ...Object.fromEntries([...SETTINGS, 'session'].map((k) => [k, $(k).value])), slow: 1 } };
+    const front = $('liveCamera').value === 'user', before = paused?.size;
+    if (!paused) setBoard(front);
+    const mine = session = paused ?? { view, hand, shots: [], parts: [], recorded: 0, hoop: null, size: [video.videoWidth, video.videoHeight], cfg: { front, ...Object.fromEntries([...SETTINGS, 'session'].map((k) => [k, $(k).value])), slow: 1 } };
+    mine.size = [video.videoWidth, video.videoHeight]; if (before && before.join() !== mine.size.join()) mine.hoop = null;
     let tracker = null, lock = null, body = 0;
     const turned = () => { if (live?.of !== mine || !video.videoWidth || (video.videoWidth === mine.size[0] && video.videoHeight === mine.size[1])) return;
       mine.size = [video.videoWidth, video.videoHeight]; const had = mine.hoop; mine.hoop = null; tracker?.setHoop(null); layout(); if (view === 'side') setMode('aim'); if (had) liveSay('The phone was turned. Mark the hoop again.'); };
@@ -654,9 +682,11 @@ $('liveStart').addEventListener('click', async () => {
       async stop() { video.removeEventListener('resize', turned); tracker?.stop(); lock?.release().catch(() => {});
         try { await mine.recorder?.finish(); } finally { stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; }
         await tracker?.done(); } };
-    layout(); renderCount(); setMode(view === 'side' ? 'aim' : 'manual');
+    layout(); renderCount(); setMode(view === 'side' && !(paused && paused.byHand) ? 'aim' : 'manual');
     navigator.wakeLock?.request('screen').then((l) => { if (live?.of === mine) lock = l; else l.release(); }, () => {});
-    stream.getVideoTracks()[0].addEventListener('ended', () => { if (live?.of === mine) endLive('The camera stopped.'); });
+    const track = stream.getVideoTracks()[0], lostIt = () => { if (live?.of === mine) pauseLive(); };
+    track.addEventListener('ended', lostIt); // a call can take the camera while the page stays in view
+    track.addEventListener('mute', () => setTimeout(() => { if (track.muted) lostIt(); }, 2500));
     liveSay('Loading the tracker. The first time takes a little while…', true);
     const watch = watchFraming(hand);
     const got = await startLive({ video, hand, withBall: view === 'side', onPhase: (p) => { setPhase(p); $('liveSkeleton').width = 1; }, // clears the last skeleton, which would freeze while a shot is read
@@ -670,13 +700,15 @@ $('liveStart').addEventListener('click', async () => {
     if (live?.of !== mine) { got.stop(); return; } // stopped while loading
     tracker = got; if (mine.hoop) tracker.setHoop(mine.hoop);
     liveSay(''); setPhase('shoot'); $('liveRec').hidden = !window.MediaRecorder;
+    if (paused?.recording) $('liveRec').click();
   } catch (err) {
     stream?.getTracks().forEach((t) => t.stop());
     if (err.message === 'stopped') return;
+    if (paused) { if (live?.of === paused) { const was = live; live = null; was.stop().catch(() => {}); } showPause(paused, 'The camera did not open. Try again, or finish with the shots you have.'); return; }
     endLive(err.name === 'NotAllowedError' ? 'The camera is not available here. The Claude app blocks it, so open this page in Safari or Chrome instead. If you are already in a browser, allow camera access for this site.'
       : err.name === 'NotFoundError' ? 'No camera was found on this device.' : err.message || 'Live mode could not start.');
   }
-});
+}
 
 // ---- marking the hoop. The overlay is drawn in the video's own pixels.
 function layout() { $('liveOver').setAttribute('viewBox', `0 0 ${session.size.join(' ')}`); drawRing(); }
@@ -701,8 +733,8 @@ function placeRing(e) {
 for (const type of ['pointerdown', 'pointermove']) $('liveOver').addEventListener(type, placeRing);
 const resizeRing = (k) => { session.hoop.r = Math.max(6, Math.min(session.size[0] / 6, session.hoop.r * k)); drawRing(); };
 $('ringLess').addEventListener('click', () => resizeRing(1 / 1.12)); $('ringMore').addEventListener('click', () => resizeRing(1.12));
-$('ringDone').addEventListener('click', () => { panel.classList.remove('lost'); live.setHoop(session.hoop); setMode('auto'); liveSay(''); });
-$('noHoop').addEventListener('click', () => { session.hoop = null; live.setHoop(null); setMode('manual'); liveSay('Tap Make or Miss after each shot.'); });
+$('ringDone').addEventListener('click', () => { panel.classList.remove('lost'); session.byHand = false; live.setHoop(session.hoop); setMode('auto'); liveSay(''); });
+$('noHoop').addEventListener('click', () => { session.hoop = null; session.byHand = true; live.setHoop(null); setMode('manual'); liveSay('Tap Make or Miss after each shot.'); });
 $('hoopAgain').addEventListener('click', () => setMode('aim'));
 
 // ---- the count
@@ -712,12 +744,14 @@ function renderCount(pop) {
     el.firstElementChild.textContent = n; if (kind === 'unsure') el.hidden = !n;
     el.classList.toggle('pop', pop === kind);
   }
+  if (pop) { flash = pop; showSignal(); setTimeout(() => { flash = null; showSignal(); }, 1400); }
   if (pop) setTimeout(() => $('liveCount').querySelector('.pop')?.classList.remove('pop'), 1500);
 }
 function setResult(shot, result) {
   shot.result = result; if (shot.card && result !== 'unsure') shot.card.shot.mark(result);
   if (shot.card) shot.card.shot.outcome = shot;
   if (live?.of.shots.includes(shot)) renderCount(result);
+  keepDraft(shot.of ?? session);
 }
 // A tap marks the last shot, or the one being read when results are tapped by hand.
 panel.addEventListener('click', (e) => {
@@ -736,14 +770,14 @@ function startRecording(mine, stream) {
   const ended = new Promise((resolve) => { rec.onstop = resolve; });
   rec.onstart = () => { mine.recordedFrom = performance.now(); };
   rec.start(1000);
-  const from = performance.now(), clock = () => { const t = Math.floor((performance.now() - from) / 1000); $('recTime').textContent = `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`; if (t >= MAX_RECORDING) endLive('Recording stopped at 10 minutes.'); };
+  const from = performance.now() - mine.recorded * 1000, clock = () => { const t = Math.floor((performance.now() - from) / 1000); $('recTime').textContent = `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`; if (t >= MAX_RECORDING) endLive('Recording stopped at 10 minutes.'); };
   const timer = setInterval(clock, 500); clock(); $('recTime').hidden = false;
   mine.recorder = { async finish() {
-    clearInterval(timer);
+    clearInterval(timer); mine.recorded = (performance.now() - from) / 1000; mine.recorder = null;
     if (rec.state !== 'inactive') rec.stop();
     await Promise.race([ended, wait(5000)]);
     const kind = (rec.mimeType || type || 'video/mp4').split(';')[0], now = new Date();
-    if (parts.length) mine.file = new File(parts, `Session ${localDate()} ${now.toTimeString().slice(0, 5).replace(':', '.')}.${kind.includes('mp4') ? 'mp4' : 'webm'}`, { type: kind, lastModified: now.getTime() });
+    if (parts.length) mine.parts.push({ from: mine.recordedFrom, file: new File(parts, `Session ${localDate()} ${now.toTimeString().slice(0, 8).replaceAll(':', '.')}.${kind.includes('mp4') ? 'mp4' : 'webm'}`, { type: kind, lastModified: now.getTime() }) });
   } };
 }
 $('liveRec').addEventListener('click', () => {
@@ -753,42 +787,78 @@ $('liveRec').addEventListener('click', () => {
   liveSay('Recording. Keep the phone still.');
 });
 
+// ---- a call, the lock button or another app
+// The camera cannot run while the page is away, so the session waits with its shots kept.
+function pauseLive() {
+  const was = live, mine = was.of; live = null;
+  mine.recording = !!mine.recorder; mine.stopping = Promise.race([was.stop().catch((err) => console.error(err)), new Promise((r) => setTimeout(r, 8000))]).then(() => keepDraft(mine)); // never leave Carry on waiting for long
+  phase = flash = null; keepDraft(mine); showPause(mine);
+}
+function showPause(mine, text) {
+  const n = mine.shots.length; panel.hidden = false; $('livePause').hidden = false; $('liveStart').disabled = true;
+  $('pauseHead').textContent = n ? `Paused. ${n} ${n === 1 ? 'shot is' : 'shots are'} kept.` : 'Paused.';
+  $('pauseText').textContent = text ?? `The camera stops when a call comes in or the screen locks.${mine.hoop ? ' When you carry on, check that the ring is still on the rim.' : ''}`;
+}
+$('pauseGo').addEventListener('click', async () => { const mine = session; $('pauseGo').disabled = true; $('pauseGo').textContent = 'Opening…'; await mine.stopping; $('pauseGo').textContent = 'Carry on'; $('pauseGo').disabled = false; goLive(mine); });
+$('pauseEnd').addEventListener('click', () => endLive('Session finished.', session));
+
+// Results so far are also kept on the device, in case the phone closes the page.
+const DRAFT = 'shotlab.draft';
+function keepDraft(mine) {
+  if (!mine?.shots) return;
+  const cards = mine.cards ?? mine.shots.map((s) => s.card).filter(Boolean), records = cards.filter((c) => c.shot.unsaved).map((c) => c.shot.record);
+  try { records.length ? localStorage.setItem(DRAFT, JSON.stringify(records)) : localStorage.removeItem(DRAFT); } catch { /* the page still holds them */ }
+}
+function offerDraft() {
+  let kept = []; try { kept = JSON.parse(localStorage.getItem(DRAFT) || '[]').filter((s) => !store.shots.some((x) => x.id === s.id)); } catch { /* nothing kept */ }
+  if (!kept.length || session || !$('recap').hidden) return;
+  const box = $('recap'), status = h('span', { role: 'status' }), clear = () => { localStorage.removeItem(DRAFT); box.hidden = true; };
+  box.hidden = false; box.replaceChildren(h('h2', {}, `${kept.length} ${kept.length === 1 ? 'shot' : 'shots'} not saved yet`), h('p', {}, `From ${kept[0].session}, ${kept.filter((s) => s.result === 'make').length} made. The page closed before you saved them.`),
+    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: async () => { try { await store.saveAll(kept); clear(); } catch { status.textContent = 'Could not save. Try again.'; } } }, 'Save them'), h('button', { onclick: clear }, 'Throw away'), status));
+}
+ready.then(offerDraft);
+
 // ---- after the session
-async function endLive(text) {
-  const ending = live, mine = ending?.of; live = null;
+async function endLive(text, waiting) {
+  const ending = live, mine = ending?.of ?? waiting; live = null; $('livePause').hidden = true;
   panel.hidden = true; document.body.classList.remove('live'); if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   $('liveStart').disabled = false; liveSay(text);
-  if (!ending) { $('files').disabled = false; return; }
+  if (!mine) { $('files').disabled = false; return; }
   mine.busy = { p: 0, text: 'Finishing up…' };
-  if (mine.shots.length || mine.recorder) { renderRecap(mine); $('recap').scrollIntoView(); }
-  try { await ending.stop(); } catch (err) { console.error(err); }
+  if (mine.shots.length || mine.recorder || mine.parts.length) { renderRecap(mine); $('recap').scrollIntoView(); }
+  try { await (ending ? ending.stop() : mine.stopping); } catch (err) { console.error(err); }
   mine.cards = mine.shots.map((s) => s.card).filter(Boolean);
   $('results').hidden = true; // so a live card is not saved and then replaced
-  if (mine.file) await analyseRecording(mine);
+  if (mine.parts.length) await analyseRecording(mine);
   $('results').hidden = false;
   mine.busy = null; $('files').disabled = false;
-  if (mine.shots.length || mine.file) renderRecap(mine);
+  if (mine.shots.length || mine.parts.length) renderRecap(mine);
+  keepDraft(mine);
 }
 
 // The recording gives finer pictures and catches shots the live view missed. Results already
 // counted carry over; the rest are judged from the video.
 async function analyseRecording(mine) {
-  const cards = [], used = new Set();
+  const cards = [], used = new Set(), all = mine.parts.length; mine.problems = [];
   $('liveStart').disabled = true;
   const lock = await navigator.wakeLock?.request('screen').catch(() => null); // a sleeping phone would stop the analysis
-  try {
-    const got = await analyse(mine.file, mine.cfg, (p, text) => { mine.busy = { p, text }; renderRecap(mine); }, (card) => cards.push(card), (at) => {
-      const when = (s) => Math.abs((s.releasedAt - mine.recordedFrom) / 1000 - at);
-      const twin = mine.shots.filter((s) => !used.has(s) && when(s) < 0.8).sort((a, b) => when(a) - when(b))[0];
-      if (twin) used.add(twin);
-      return { hoop: twin?.hoop ?? mine.hoop, result: twin?.result === 'make' || twin?.result === 'miss' ? twin.result : null };
-    });
-    if (got.cards) mine.arcs = await stillOf(got.video, got.data);
-    mine.problems = got.problems;
-  } catch (err) {
-    if (!cancelled) console.error(err);
-    mine.problems = [cancelled ? 'Analysis stopped. The shots read live are below.' : `The recording could not be analysed. The shots read live are below, and you can still save the video.`];
-    cards.length = 0;
+  for (const [i, part] of mine.parts.entries()) {
+    const own = [], had = new Set(used);
+    try {
+      if (cancelled) break;
+      const got = await analyse(part.file, mine.cfg, (p, text) => { mine.busy = { p: (i + p) / all, text: all > 1 ? `Part ${i + 1} of ${all}. ${text}` : text }; renderRecap(mine); }, (card) => own.push(card), (at) => {
+        const when = (s) => Math.abs((s.releasedAt - part.from) / 1000 - at);
+        const twin = mine.shots.filter((s) => !used.has(s) && when(s) < 0.8).sort((a, b) => when(a) - when(b))[0];
+        if (twin) used.add(twin);
+        return { hoop: twin?.hoop ?? mine.hoop, result: twin?.result === 'make' || twin?.result === 'miss' ? twin.result : null };
+      });
+      if (got.cards) mine.arcs ??= await stillOf(got.video, got.data);
+      mine.problems.push(...got.problems); cards.push(...own);
+    } catch (err) {
+      if (!cancelled) console.error(err);
+      mine.problems.push(cancelled ? 'Analysis stopped. The shots read live are below.' : `The recording could not be analysed. The shots read live are below, and you can still save the video.`);
+      for (const s of used) if (!had.has(s)) used.delete(s);
+    }
   }
   $('liveStart').disabled = false; lock?.release().catch(() => {});
   if (!cards.length) return;
@@ -803,21 +873,22 @@ function renderRecap(mine) {
   const cards = (mine.cards ?? []).filter((c) => c.isConnected), results = busy ? mine.shots.map((s) => s.result) : cards.map((c) => c.shot.result);
   const made = results.filter((r) => r === 'make').length, decided = made + results.filter((r) => r === 'miss').length;
   const open = busy ? [] : cards.filter((c) => !c.shot.result), unsaved = busy ? [] : cards.filter((c) => c.shot.unsaved);
-  for (const c of cards) c.shot.changed = () => { if (!mine.busy) renderRecap(mine); };
+  for (const c of cards) c.shot.changed = () => { if (!mine.busy) { renderRecap(mine); keepDraft(mine); } };
   const status = h('span', { role: 'status' });
   box.hidden = false;
   if (busy && box.querySelector('progress') && box.dataset.of === String(mine.shots.length)) { box.querySelector('progress').value = busy.p; box.querySelector('.now').textContent = busy.text; return; }
   box.dataset.of = busy ? mine.shots.length : '';
   box.replaceChildren(...[h('span', { class: 'chip' }, 'Session finished'),
+    open.length ? [h('h3', {}, `${open.length} ${open.length === 1 ? 'shot' : 'shots'} to check first`), ...open.map(checkRow)] : '',
+    busy ? '' : takeaway(cards, mine.memo ??= {}),
     h('h2', {}, decided ? `${made} of ${decided} made` : results.length ? `${results.length} ${results.length === 1 ? 'shot' : 'shots'}` : busy ? 'Reading your session' : 'No shots found'),
     busy ? [h('p', { class: 'now' }, busy.text), h('progress', { max: 1, value: busy.p }), h('p', { class: 'muted' }, 'Keep this page open until it finishes.'),
       mine.recorder ? h('div', { class: 'row' }, h('button', { onclick: () => { cancelled = true; } }, 'Stop analysing')) : '']
       : [...(mine.problems ?? []).map((p) => h('p', {}, p)),
         cards.length ? h('p', {}, unsaved.length ? 'Each shot is below. Check them, then save.' : open.length ? '' : 'All shots are saved.') : '',
         h('div', { class: 'row' }, unsaved.length ? h('button', { class: 'primary', onclick: async (e) => { e.target.disabled = true; for (const c of unsaved) await c.shot.save(); } }, `Save ${unsaved.length} ${unsaved.length === 1 ? 'shot' : 'shots'}`) : '',
-          mine.file ? h('button', { onclick: () => saveFile(mine.file.name, mine.file, mine.file.type, status) }, 'Save video') : '', status),
-        arcs(mine.arcs, cards),
-        open.length ? [h('h3', {}, `${open.length} ${open.length === 1 ? 'shot' : 'shots'} to check`), ...open.map(checkRow)] : '']].flat(3));
+          mine.parts.map(({ file }, i) => h('button', { onclick: () => saveFile(file.name, file, file.type, status) }, mine.parts.length > 1 ? `Save video ${i + 1}` : 'Save video')), status),
+        arcs(mine.arcs, cards)]].flat(3).filter((x) => x !== ''));
 }
 // ---------- every flight together ----------
 // A picture of the scene to draw on.
@@ -831,11 +902,39 @@ function arcs(still, cards) {
   if (!still || list.length < 2) return '';
   const canvas = h('canvas', { width: still.c.width, height: still.c.height, role: 'img', 'aria-label': 'The flight of every traced shot' });
   paintAll(canvas, still.c, list, still.k);
-  const row = (result, name) => { const f = list.filter((s) => s.result === result).map((s) => s.flight); if (!f.length) return ''; const land = Math.round(mean(f.map((x) => x.landing)) * 100);
-    return h('tr', {}, h('th', { class: result }, `${f.length} ${name}`), h('td', {}, `${Math.round(mean(f.map((x) => x.entry)))}°`), h('td', {}, `${mean(f.map((x) => x.peak)).toFixed(1)} m`), h('td', {}, land ? `${Math.abs(land)} cm ${land > 0 ? 'long' : 'short'}` : 'Centre')); };
-  return h('div', { class: 'arcs' }, h('h3', {}, 'Every shot together'), canvas,
-    h('table', {}, h('thead', {}, h('tr', {}, ['', 'Entry angle', 'Peak above rim', 'Landed'].map((t) => h('th', {}, t)))), h('tbody', {}, row('make', 'made'), row('miss', 'missed'))),
-    h('p', {}, 'Averages. With few shots, a difference here can be chance.'));
+  const of = (result) => list.filter((s) => s.result === result).map((s) => s.flight), land = (f) => mean(f.map((x) => x.landing));
+  const row = (result, name) => { const f = of(result); if (!f.length) return ''; const cm = Math.round(land(f) * 100);
+    return h('tr', {}, h('th', { class: result }, `${f.length} ${name}`), h('td', {}, `${Math.round(mean(f.map((x) => x.entry)))}°`), h('td', {}, `${mean(f.map((x) => x.peak)).toFixed(1)} m`), h('td', {}, cm ? `${Math.abs(cm)} cm ${cm > 0 ? 'long' : 'short'}` : 'Centre')); };
+  const tell = (result, name) => { const f = of(result); if (!f.length) return ''; const d = landed(land(f)), steep = arc(mean(f.map((x) => x.entry))).short.toLowerCase();
+    return h('li', { class: result }, h('strong', {}, `${f.length} ${name}. `), `On average ${d.size ? `${d.size} ${d.short.toLowerCase()}` : 'down the middle'}, with a ${steep} arc.`); };
+  return h('div', { class: 'arcs' }, h('h3', {}, 'Every shot together'), canvas, h('ul', {}, tell('make', 'made'), tell('miss', 'missed')),
+    h('details', {}, h('summary', {}, 'The numbers'), h('table', {}, h('thead', {}, h('tr', {}, ['', 'Entry angle', 'Peak above rim', 'Landed'].map((t) => h('th', {}, t)))), h('tbody', {}, row('make', 'made'), row('miss', 'missed'))),
+      h('p', {}, 'Averages. With few shots, a difference here can be chance.')));
+}
+
+// ---------- the one takeaway ----------
+// Made once per set of results, because drawing the two pictures takes a moment.
+function takeaway(cards, box) {
+  const done = cards.map((c) => c.shot).filter((s) => s.result && !s.busy); if (!done.length) return '';
+  const tally = {}; for (const s of done) { const k = `${s.kind} ${s.record.type}`; tally[k] = (tally[k] ?? 0) + 1; }
+  const most = Object.entries(tally).sort((a, b) => b[1] - a[1])[0][0], same = done.filter((s) => `${s.kind} ${s.record.type}` === most), { view, hand, type } = same[0].record;
+  const stamp = same.map((s) => s.record.id + s.result + !!s.flight + s.record.metrics.kneeDip).join() + store.shots.length; if (box.stamp === stamp) return box.said;
+  const ids = new Set(same.map((s) => s.record.id)), today = same.map((s) => s.record), saved = store.shots.filter((s) => s.view === view && s.hand === hand && s.type === type && !ids.has(s.id));
+  const told = readSession({ today, saved, view }), status = h('span', { role: 'status' });
+  let run = 0, best = 0; for (const c of cards) { run = c.shot.result === 'make' ? run + 1 : 0; best = Math.max(best, run); }
+  const pair = h('div', { class: 'pair' });
+  box.stamp = stamp;
+  box.said = h('div', { class: 'take' }, h('h2', {}, told.head), h('p', {}, told.body), h('p', { class: 'cue' }, told.cue),
+    told.key ? h('div', { class: 'row' }, h('button', { onclick: async (e) => {
+      try { await store.save({ id: 'focus', kind: 'focus', key: told.key, text: told.cue, type, zone: 'all', view, hand, since: Date.now() }); e.target.disabled = true; status.textContent = 'Saved. Insights will check whether it helps.'; } catch { status.textContent = 'Could not save.'; }
+    } }, 'Work on this'), status) : '',
+    best >= 3 ? h('p', {}, `Best run: ${best} in a row.`) : '', pair,
+    h('details', {}, h('summary', {}, 'How sure is this?'), h('p', {}, told.sure, told.source ? [' ', link(told.source), '.'] : ''),
+      h('p', {}, 'Where it can, a tip gives you something to picture or aim at rather than a joint to think about. In one small study, college players made more free throws when told to focus on the basket than when told to focus on their wrist. ', link('cues'), '.')));
+  const pick = (result) => { const g = same.filter((s) => s.result === result); if (told.key && told.key !== 'miss') { const v = (s) => s.record.metrics[told.key], avg = mean(g.map(v).filter(Number.isFinite)); return g.filter((s) => Number.isFinite(v(s))).sort((a, b) => Math.abs(v(a) - avg) - Math.abs(v(b) - avg))[0]; } return g.at(-1); };
+  const one = pick('make'), two = pick('miss'), key = moment(told.key), when = { dip: 'at the lowest point', set: 'before the push', release: 'letting go' }[key];
+  if (one && two) Promise.all([one.picture(key), two.picture(key)]).then(([a, b]) => { if (a && b) pair.replaceChildren(h('figure', {}, a, h('figcaption', {}, `✓ A make, ${when}`)), h('figure', {}, b, h('figcaption', {}, `✕ A miss, ${when}`))); }).catch(console.error);
+  return box.said;
 }
 
 // An uploaded video does not say where the hoop is. One tap does, and then every shot in it
@@ -855,7 +954,7 @@ async function hoopPrompt({ video, data, cards }, cfg) {
         tracks.push({ ...t, card });
         if (!card.shot.result && ['make', 'miss'].includes(t.verdict.result)) card.shot.mark(t.verdict.result);
       }
-      giveFlights(video, data, tracks); const box2 = h('div', { class: 'traced' }), fill = () => box2.replaceChildren(arcs(still, left.filter((c) => c.isConnected)));
+      giveFlights(video, data, tracks); const box2 = h('div', { class: 'traced' }), memo = {}, fill = () => { const now = left.filter((c) => c.isConnected); box2.replaceChildren(takeaway(now, memo), arcs(still, now)); };
       for (const c of left) c.shot.changed = fill; fill(); box.replaceWith(box2);
     } catch (err) { if (!cancelled) console.error(err); status.textContent = cancelled ? 'Stopped.' : 'The ball could not be traced in this video.'; for (const b of [go, less, more]) b.disabled = false; }
     $('progress').hidden = true; $('files').disabled = $('liveStart').disabled = false;
@@ -908,7 +1007,7 @@ function drawChecks() {
   $('frameChecks').classList.toggle('done', frameNow?.state === 'ok');
 }
 $('liveStop').addEventListener('click', () => endLive('Session finished.'));
-document.addEventListener('visibilitychange', () => { if (document.hidden && live) endLive('The session ended because the page was hidden.'); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && live) pauseLive(); });
 
 for (const v of ['side', 'front']) for (const d of METRICS[v]) if (!d.rough && !d.traced && d.key !== 'followHold' && !$('liveMeasure').querySelector(`[value="${d.key}"]`)) $('liveMeasure').append(h('option', { value: d.key }, d.label));
 
@@ -951,28 +1050,31 @@ function callOut(shot, { metrics, problem }) {
   shot.key = def.key;
   const makes = store.shots.filter((s) => s.result === 'make' && s.view === view && s.hand === hand && s.type === type).map((s) => s.metrics[def.key]).filter(Number.isFinite);
   const known = makes.length >= MIN_PER_GROUP, away = known && value != null ? (value - mean(makes)) / sd(makes) : 0;
-  const verdict = value == null ? 'not read on this shot' : !known ? '' : Math.abs(away) > 2 ? `${away > 0 ? 'higher' : 'lower'} than your makes` : 'like your makes';
-  $('liveValue').textContent = value == null ? '' : fmt(def, value);
-  $('liveNote').textContent = `Shot ${n}: ${def.label}${verdict ? `, ${verdict}` : ''}${known ? ` (they average ${fmt(def, mean(makes))})` : ''}`;
-  if (first) $('liveSpeed').textContent = `Read ${((performance.now() - shot.releasedAt) / 1000).toFixed(1)} seconds after release.`;
+  const words = !known || value == null ? '' : Math.abs(away) > 2 ? `You ${seen(def.key, away > 0)} than on your makes` : 'Like your makes';
+  $('liveValue').textContent = '';
+  $('liveNote').textContent = value == null ? `Shot ${n}: not read clearly.` : words ? `Shot ${n}: ${words}.` : `Shot ${n} read.`;
+  if (first) $('liveSpeed').textContent = value == null ? '' : `${def.label}: ${fmt(def, value)}${known ? `, your makes average ${fmt(def, mean(makes))}` : ''}.`;
   liveSay({ legs: `Shot ${n}: your feet were cut off or hidden, so leg measures may be blank.`, side: `Shot ${n}: your ${hand} arm was hidden.`, arm: `Shot ${n}: your shooting arm was hard to see.` }[problem === 'legs' || problem === 'side' ? problem : problem ? 'arm' : ''] ?? '');
-  if (first && value != null && $('liveVoice').checked) speak(`${def.label.replace(/ at .*/, '')}: ${value.toFixed(def.dp) + { '°': ' degrees', ' s': ' seconds', ' torsos': ' torsos', ' sw': ' shoulder widths' }[def.unit]}${verdict ? `, ${verdict}` : ''}.`);
+  if (first && words && $('liveVoice').checked) speak(`${words}.`);
   return value;
 }
 
 // The big signal, readable from the court. Shots are watched for in every phase.
 const SIGNAL = { shoot: 'Shoot', hold: 'Hold', wait: 'Wait' };
-let phase = null, frameNow = null, tones = null;
+let phase = null, frameNow = null, tones = null, flash = null;
 function setPhase(next) {
   if (phase && phase !== next && next !== 'wait') beep(next === 'shoot' ? [660, 990] : [440]);
   phase = next; showSignal();
 }
 function showSignal() {
   const bad = phase === 'shoot' && frameNow && frameNow.state !== 'ok', box = $('liveSignal');
-  box.className = panel.dataset.signal = bad ? 'fix' : phase ?? '';
-  box.querySelector('strong').textContent = bad ? frameNow.do : SIGNAL[phase] ?? 'Starting';
-  box.querySelector('span').textContent = bad ? frameNow.why : { shoot: frameNow ? 'Whole body in view.' : 'Looking for you…', hold: 'Shot seen. Keep your arm up.', wait: 'Reading your shot.' }[phase] ?? '';
-  box.querySelector('svg').dataset.arrow = bad ? frameNow.arrow : '';
+  // On the scoreboard the result takes the whole screen for a moment, unless a shot is under way.
+  const news = flash && panel.classList.contains('wide') && phase === 'shoot' && panel.dataset.mode !== 'aim' ? flash : null;
+  box.className = panel.dataset.signal = news ?? (bad ? 'fix' : phase ?? '');
+  box.querySelector('strong').textContent = news ? { make: 'Made', miss: 'Missed', unsure: 'Unsure' }[news] : bad ? frameNow.do : SIGNAL[phase] ?? 'Starting';
+  box.querySelector('strong').style.setProperty('--letters', box.querySelector('strong').textContent.length);
+  box.querySelector('span').textContent = news ? (news === 'unsure' ? 'Settle it at the end.' : '') : bad ? frameNow.why : { shoot: frameNow ? 'Whole body in view.' : 'Looking for you…', hold: 'Shot seen. Keep your arm up.', wait: 'Reading your shot.' }[phase] ?? '';
+  box.querySelector('svg').dataset.arrow = bad && !news ? frameNow.arrow : '';
   if (phase === 'hold' || phase === 'wait') $('bodyBox').toggleAttribute('hidden', true);
   drawChecks();
 }
@@ -984,6 +1086,10 @@ function beep(notes) {
     o.connect(g).connect(tones.destination); o.start(t); o.stop(t + 0.17);
   });
 }
+
+// The scoreboard fills the screen with one word and the count, for reading from the court.
+function setBoard(on) { panel.classList.toggle('wide', on); $('boardSwap').textContent = on ? 'Show camera' : 'Scoreboard'; }
+$('boardSwap').addEventListener('click', () => { setBoard(!panel.classList.contains('wide')); showSignal(); });
 
 let voice = null;
 // Outside Claude, fall back to the phone's or laptop's own voice.
@@ -1022,16 +1128,39 @@ async function saveFile(filename, data, type, status) {
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     }
-  } catch (e) { status.textContent = e.name === 'AbortError' ? '' : 'The file was not saved.'; }
+    return true;
+  } catch (e) { status.textContent = e.name === 'AbortError' ? '' : 'The file was not saved.'; return false; }
+}
+
+// ---------- backup ----------
+const BACKUP = 'shotlab.backup';
+let dataSaid = '';
+function dataCard() {
+  const docs = [...new Map([...raw, ...Object.values(pending)].map((d) => [d.id, d])).values()], total = countShots(docs), status = h('p', { role: 'status' }, dataSaid);
+  let last = null; try { last = JSON.parse(localStorage.getItem(BACKUP)); } catch { /* never */ }
+  const fresh = Math.max(0, total - (last?.total ?? 0)), input = h('input', { type: 'file', id: 'restore', accept: '.json,.csv,application/json,text/csv', hidden: true, onchange: async () => {
+    const file = input.files[0]; input.value = ''; if (!file) return;
+    try {
+      const { add, had, bad } = unpack(await file.text(), docs); await ready; if (add.length) await store.saveAll(add);
+      dataSaid = `Brought back ${countShots(add)} shots.${had ? ` ${had} were already here.` : ''}${bad ? ` ${bad} could not be read and were left out.` : ''}`;
+    } catch (err) { console.error(err); dataSaid = 'That file is not a Shot Lab backup. Nothing was changed.'; }
+    renderShots();
+  } });
+  return h('div', { class: 'card data' }, h('h2', {}, 'Keep your shots safe'),
+    h('p', {}, window.claude ? 'Your shots are saved to your Claude account.' : 'Your shots live in this browser only. Clearing its data or changing phones would lose them. The home screen icon and Safari can each keep their own.'),
+    h('p', {}, !total ? 'Changing phones? Bring your shots back from a backup.' : !last ? `${total} shots, never backed up.` : fresh ? `${fresh} new ${fresh === 1 ? 'shot' : 'shots'} since your backup on ${last.day}.` : `All backed up on ${last.day}.`),
+    h('div', { class: 'row' }, total ? h('button', { class: 'primary', onclick: async () => {
+      if (await saveFile(`shot-lab-backup-${localDate()}.json`, pack(docs), 'application/json', status)) { try { localStorage.setItem(BACKUP, JSON.stringify({ day: localDate(), total })); } catch { /* only the reminder is lost */ } dataSaid = 'Backup made. Keep the file somewhere safe, such as iCloud Drive.'; renderShots(); }
+    } }, 'Back up now') : '', h('button', { onclick: () => input.click() }, 'Bring shots back'), input), status);
 }
 
 function renderShots() {
   const root = $('view-shots');
   const shots = sortShots().reverse().filter((s) => !s.quick);
-  if (!shots.length && !store.logs.length) { root.replaceChildren(h('div', { class: 'card' }, 'No saved shots yet. Analyse a clip and save its shots, or use Log to record shots without filming.')); return; }
+  if (!shots.length && !store.logs.length) { root.replaceChildren(dataCard(), h('div', { class: 'card' }, 'No saved shots yet. Analyse a clip and save its shots, or use Log to record shots without filming.')); return; }
   const status = h('span', { class: 'muted', role: 'status' });
   const logs = [...store.logs].sort((a, b) => b.entries[0].t - a.entries[0].t);
-  root.replaceChildren(h('div', { class: 'card' },
+  root.replaceChildren(dataCard(), h('div', { class: 'card' },
     h('h2', {}, 'Saved shots'), h('div', { class: 'row' }, h('button', { onclick: () => exportCsv(status) }, 'Export CSV'), status),
     logs.length ? h('div', {}, h('h3', {}, 'Quick logs'), h('div', { class: 'scroll' }, h('table', {}, h('tbody', {}, logs.map((log) => {
       const list = unpackLog(log); let armed = false;
@@ -1140,7 +1269,7 @@ function feedbackCard(base, shots, rows) {
   const testable = rows.filter((r) => r.testable), found = testable.filter((r) => r.verdict === 'differs').sort((a, b) => Math.abs(b.g) - Math.abs(a.g))[0];
   say('Your form', !shots.length ? 'Needs filmed shots. Quick logs record where and when you make shots, not how.' : pooled ? 'Choose one shot type or court area above. Form changes with distance, so mixing them would mislead.'
     : !testable.length ? `Needs ${MIN_PER_GROUP} makes and ${MIN_PER_GROUP} misses of this shot.`
-      : found ? `${found.def.label} differs most: ${fmt(found.def, mean(found.makes))} on makes, ${fmt(found.def, mean(found.misses))} on misses.`
+      : found ? [`On your makes, you ${seen(found.def.key, mean(found.makes) > mean(found.misses))}. `, h('span', { class: 'muted' }, `${found.def.label}: ${fmt(found.def, mean(found.makes))} on makes, ${fmt(found.def, mean(found.misses))} on misses.`)]
         : 'Your form looks the same on makes and misses. The cause is more likely something this app cannot see, such as aim, or chance.');
   if (!pooled && shots.length) {
     const typical = TYPICAL[shots[0].type], knee = rows.find((r) => r.def.key === 'kneeDip'), arc = rows.find((r) => r.def.key === 'releaseAngle');
@@ -1265,7 +1394,7 @@ function renderInsights() {
   const summary = h('div', { class: 'card' },
     h('div', { class: 'tally' }, h('div', {}, h('b', {}, String(makes)), 'filmed makes'), h('div', {}, h('b', {}, String(misses)), 'filmed misses'), h('div', {}, h('b', {}, pct(makes / shots.length)), 'make rate')),
     makes >= MIN_PER_GROUP && misses >= MIN_PER_GROUP
-      ? h('p', {}, `With this many shots, only differences of about d = ${detectableD(makes, misses).toFixed(1)} or larger are likely to be detected. “No clear difference” does not mean there is none.`)
+      ? h('p', {}, `With this many shots, only a difference about ${detectableD(makes, misses).toFixed(1)} times your usual shot-to-shot wobble, or bigger, is likely to show. “No clear difference” does not mean there is none.`)
       : h('p', {}, `Comparisons start at ${MIN_PER_GROUP} makes and ${MIN_PER_GROUP} misses. Around 30 of each gives a much more useful picture.`),
     filters.type === 'all' && new Set(shots.map((s) => s.type)).size > 1
       ? h('p', { class: 'warn' }, 'Shot types are pooled. Mechanics and make rate both change with distance, so filter to one shot type before reading differences.') : null);
@@ -1281,7 +1410,7 @@ function renderInsights() {
     const [mk, mkn] = count('make'), [ms, msn] = count('miss');
     const list = flagged.filter((f) => f.shot.result === 'miss' && f.flags.length).reverse();
     attribution = h('div', {},
-      h('p', {}, h('strong', {}, `${ms} of ${msn} misses`), ` had at least one measure far outside your makes (more than 2 SD). For comparison, ${mk} of ${mkn} makes did too.`),
+      h('p', {}, h('strong', {}, `${ms} of ${msn} misses`), ` had at least one measure far outside your usual range. For comparison, ${mk} of ${mkn} makes did too.`),
       h('p', { class: 'muted' }, 'Only the gap between those two rates points to mechanics. Misses that look like your makes may come from things this app cannot see: aim, ball spin, grip, or chance.'),
       list.length ? h('details', {}, h('summary', {}, 'Unusual misses'), h('table', {}, h('tbody', {}, list.map((f) => h('tr', {},
         h('td', {}, `${f.shot.session}, ${f.shot.clip}${f.shot.missDir ? ', ' + f.shot.missDir : ''}`),
@@ -1291,7 +1420,7 @@ function renderInsights() {
 
   const mechanics = h('div', { class: 'card' },
     h('h2', {}, 'Makes compared with misses'),
-    h('p', { class: 'muted' }, h('span', { class: 'key make' }), 'makes  ', h('span', { class: 'key miss' }), 'misses. The bar marks each mean. g is Hedges’ g (misses minus makes); p is corrected across all measures by permutation. This is correlational, and assumes shots are independent.'),
+    h('details', {}, h('summary', {}, 'Every measure, with the statistics'), h('p', { class: 'muted' }, h('span', { class: 'key make' }), 'makes  ', h('span', { class: 'key miss' }), 'misses. The bar marks each mean. g is Hedges’ g (misses minus makes); p is corrected across all measures by permutation. This is correlational, and assumes shots are independent.'),
     [...rows].sort((a, b) => (Number.isFinite(b.g) ? Math.abs(b.g) : -1) - (Number.isFinite(a.g) ? Math.abs(a.g) : -1)).map((r) => {
       if (!r.makes.length && !r.misses.length) return null;
       const side = (v) => v.length ? `${fmt(r.def, mean(v))}${v.length > 1 ? ` (SD ${sd(v).toFixed(r.def.dp)})` : ''}, n = ${v.length}` : '–';
@@ -1299,7 +1428,7 @@ function renderInsights() {
         h('h3', {}, r.def.label, h('span', { class: 'badge ' + r.verdict }, VERDICT[r.verdict])),
         h('p', { class: 'muted' }, `Makes ${side(r.makes)}. Misses ${side(r.misses)}.` + (r.testable ? ` g = ${r.g.toFixed(2)}, p ${r.p < 0.001 ? '< 0.001' : '= ' + r.p.toFixed(3)}` : '')),
         stripPlot(r));
-    }));
+    })));
 
   const half = halves(base);
   const missDirs = base.filter((s) => s.result === 'miss' && s.missDir);
@@ -1399,3 +1528,17 @@ function refresh() {
 $('spotPicker').open = window.innerWidth > 800; // room for it beside the video controls
 window.addEventListener('hashchange', route);
 route();
+
+// ---------- opening without signal ----------
+if (!window.claude && 'serviceWorker' in navigator) (async () => {
+  const say = (...body) => $('offline').replaceChildren(...body);
+  try {
+    const had = !!navigator.serviceWorker.controller, reg = await navigator.serviceWorker.register('sw.js');
+    const offer = (worker) => say('A new version is ready. ', h('button', { onclick: () => { if (live || session?.busy) { say('Finish this session first, then reload.'); return; } navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true }); worker.postMessage('use now'); } }, 'Update'));
+    const follow = (worker) => { if (!had) say('Getting ready to work without signal, about 43 MB…');
+      worker.addEventListener('statechange', () => { if (worker.state === 'installed' && had) offer(worker); else if (worker.state === 'activated') say('Ready to open without signal.'); else if (worker.state === 'redundant' && !reg.active) say('Not ready to open without signal yet. It will try again next time.'); }); };
+    if (reg.waiting && had) offer(reg.waiting); else if (reg.active) say('Ready to open without signal.');
+    if (reg.installing) follow(reg.installing);
+    reg.addEventListener('updatefound', () => follow(reg.installing));
+  } catch (err) { console.warn(err); }
+})();
