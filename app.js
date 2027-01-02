@@ -577,7 +577,7 @@ $('liveStart').addEventListener('click', async () => {
     if (!navigator.mediaDevices?.getUserMedia || !HTMLVideoElement.prototype.requestVideoFrameCallback) throw new DOMException('', 'NotAllowedError');
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: $('liveCamera').value }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
     const video = $('liveVideo'), view = $('view').value, hand = $('hand').value; video.srcObject = stream; await video.play();
-    panel.hidden = false; document.body.classList.add('live'); $('files').disabled = true; $('recap').hidden = true; phase = frameNow = tapFor = null;
+    panel.hidden = false; document.body.classList.add('live'); $('files').disabled = true; $('recap').hidden = true; phase = frameNow = tapFor = null; $('bodyBox').toggleAttribute('hidden', true); drawChecks();
     try { panel.requestFullscreen?.()?.catch(() => {}); } catch { /* the page still covers the window */ }
     for (const id of ['liveValue', 'liveNote', 'liveSpeed']) $(id).textContent = '';
     showSignal(); $('liveStop').hidden = false; $('liveRec').hidden = true; $('liveRec').classList.remove('on'); $('liveRec').lastElementChild.textContent = 'Record'; $('recTime').hidden = true;
@@ -598,7 +598,7 @@ $('liveStart').addEventListener('click', async () => {
     const watch = watchFraming(hand);
     const got = await startLive({ video, hand, withBall: view === 'side', onPhase: (p) => { setPhase(p); $('liveSkeleton').width = 1; }, // clears the last skeleton, which would freeze while a shot is read
       onSkip: (missed) => { tapFor = null; liveSay(missed ? 'I missed part of that shot, so it was not counted. Wait for Shoot before the next one.' : 'That did not look like a full shot, so it was skipped.'); },
-      onPose: (lm, W, H, fresh) => { const c = $('liveSkeleton'); c.width = W; c.height = H; if (lm && fresh) skeleton(c, lm, 1, hand); if (lm) body = Math.abs(lm[hand === 'left' ? 27 : 28].y - lm[0].y) * mine.size[0] / W; watch(lm, H); },
+      onPose: (lm, W, H, fresh) => { const c = $('liveSkeleton'); c.width = W; c.height = H; if (lm && fresh) skeleton(c, lm, 1, hand); if (lm) body = Math.abs(lm[hand === 'left' ? 27 : 28].y - lm[0].y) * mine.size[0] / W; watch(lm, W, H); },
       onShot: (shot) => liveShot(shot, view, hand), finishShot: finishLiveShot,
       onResult: (shot, { result, clip }) => { if (shot.by === 'you') return; shot.clip = clip; setResult(shot, result); },
       onHoop: (state, hoop) => { if (live?.of !== mine) return; mine.hoop = hoop; drawRing(); panel.classList.toggle('lost', state === 'lost');
@@ -767,19 +767,37 @@ function checkRow(card) {
     h('button', { onclick: () => card.shot.mark('miss') }, 'Miss'), h('button', { class: 'make', onclick: () => card.shot.mark('make') }, 'Make'));
 }
 
-// Says what to change until the whole body is in view, so shots are not wasted.
-const FRAMING = { nobody: 'I cannot see you yet.', feet: 'Feet out of view. Step back, or move the camera back.', far: 'You look small. Come closer.', headroom: 'Not enough space above you. Tilt the camera up or step back.', ok: 'Whole body in view.' };
+// Shows what to change while the camera is being set up or moved. Never spoken: by the time
+// a sentence is finished, the picture has changed.
 function watchFraming(hand) {
-  const recent = []; let shown = null, spokenAt = 0, wasOk = false;
-  return (lm, height) => {
-    recent.push(framing(lm, height, hand)); if (recent.length > 7) recent.shift();
-    const now = recent[recent.length - 1];
-    if (now === shown || recent.filter((c) => c === now).length < 5) return; // ignore flickers
-    shown = frameNow = now; showSignal();
-    // Aloud only while setting up. Later, walking off to fetch the ball is not a problem.
-    if (!wasOk && (now === 'ok' || Date.now() - spokenAt > 4000) && $('liveVoice').checked) { speak(FRAMING[now]); spokenAt = Date.now(); }
-    wasOk ||= now === 'ok';
+  const recent = [];
+  return (lm, width, height) => {
+    const now = framing(lm, width, height, hand);
+    drawBody(lm, width, now.state === 'ok');
+    recent.push(now.state); if (recent.length > 3) recent.shift();
+    if (frameNow && now.state === frameNow.state && now.do === frameNow.do && now.edge === frameNow.edge) { frameNow = now; drawChecks(); return; }
+    if (recent.filter((c) => c === now.state).length < 2) return; // ignore single flickers
+    frameNow = now; drawChecks(); showSignal();
   };
+}
+// Corners around the player, following every look.
+function drawBody(lm, width, good) {
+  const box = $('bodyBox'), on = lm && phase !== 'hold' && phase !== 'wait';
+  box.toggleAttribute('hidden', !on); if (!on) return;
+  const k = session.size[0] / width, [W, H] = session.size, scale = Math.max(panel.clientWidth / W, panel.clientHeight / H);
+  const rim = 16 / scale; // the corners stay inside what the camera sees
+  const xs = lm.map((p) => p.x * k), ys = lm.map((p) => p.y * k), tall = Math.max(...ys) - Math.min(...ys), fit = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const l = fit(Math.min(...xs) - tall * 0.08, rim, W - rim), r = fit(Math.max(...xs) + tall * 0.08, rim, W - rim);
+  const t = fit(Math.min(...ys) - tall * 0.12, rim, H - rim), b = fit(Math.max(...ys) + tall * 0.04, rim, H - rim), c = Math.min(r - l, b - t) * 0.25;
+  box.setAttribute('d', `M${l} ${t + c}V${t}H${l + c}M${r - c} ${t}H${r}V${t + c}M${r} ${b - c}V${b}H${r - c}M${l + c} ${b}H${l}V${b - c}`);
+  box.setAttribute('class', good ? 'good' : '');
+}
+function drawChecks() {
+  const checks = frameNow?.checks;
+  panel.dataset.edge = phase === 'hold' || phase === 'wait' ? '' : frameNow?.edge ?? '';
+  for (const el of $('frameChecks').children) el.className = !checks ? '' : checks[el.dataset.check] ? 'yes' : 'no';
+  $('aimFix').textContent = frameNow && frameNow.state !== 'ok' ? `${{ up: '↑ ', down: '↓ ', left: '← ', right: '→ ' }[frameNow.arrow] ?? ''}${frameNow.do}. ${frameNow.why}` : '';
+  $('frameChecks').classList.toggle('done', frameNow?.state === 'ok');
 }
 $('liveStop').addEventListener('click', () => endLive('Session finished.'));
 document.addEventListener('visibilitychange', () => { if (document.hidden && live) endLive('The session ended because the page was hidden.'); });
@@ -829,8 +847,8 @@ function callOut(shot, { metrics, problem }) {
   $('liveValue').textContent = value == null ? '' : fmt(def, value);
   $('liveNote').textContent = `Shot ${n}: ${def.label}${verdict ? `, ${verdict}` : ''}${known ? ` (they average ${fmt(def, mean(makes))})` : ''}`;
   if (first) $('liveSpeed').textContent = `Read ${((performance.now() - shot.releasedAt) / 1000).toFixed(1)} seconds after release.`;
-  liveSay(problem ? trackingAdvice(problem, hand, view) : '');
-  if (first && $('liveVoice').checked) speak(value == null && problem ? trackingAdvice(problem, hand, view) : value == null ? `${def.label.replace(/ at .*/, '')} not read on this shot.` : `${def.label.replace(/ at .*/, '')}: ${value.toFixed(def.dp) + { '°': ' degrees', ' s': ' seconds', ' torsos': ' torsos', ' sw': ' shoulder widths' }[def.unit]}${verdict ? `, ${verdict}` : ''}.`);
+  liveSay({ legs: `Shot ${n}: your feet were cut off or hidden, so leg measures may be blank.`, side: `Shot ${n}: your ${hand} arm was hidden.`, arm: `Shot ${n}: your shooting arm was hard to see.` }[problem === 'legs' || problem === 'side' ? problem : problem ? 'arm' : ''] ?? '');
+  if (first && value != null && $('liveVoice').checked) speak(`${def.label.replace(/ at .*/, '')}: ${value.toFixed(def.dp) + { '°': ' degrees', ' s': ' seconds', ' torsos': ' torsos', ' sw': ' shoulder widths' }[def.unit]}${verdict ? `, ${verdict}` : ''}.`);
   return value;
 }
 
@@ -842,10 +860,13 @@ function setPhase(next) {
   phase = next; showSignal();
 }
 function showSignal() {
-  const bad = phase === 'shoot' && frameNow && frameNow !== 'ok';
-  $('liveSignal').className = panel.dataset.signal = bad ? 'fix' : phase ?? '';
-  $('liveSignal').firstElementChild.textContent = bad ? 'Fix the view' : SIGNAL[phase] ?? 'Starting';
-  $('liveSignal').lastElementChild.textContent = bad ? FRAMING[frameNow] : { shoot: frameNow ? FRAMING.ok : 'Looking for you…', hold: 'Shot seen. Keep your arm up.', wait: 'Reading your shot.' }[phase] ?? '';
+  const bad = phase === 'shoot' && frameNow && frameNow.state !== 'ok', box = $('liveSignal');
+  box.className = panel.dataset.signal = bad ? 'fix' : phase ?? '';
+  box.querySelector('strong').textContent = bad ? frameNow.do : SIGNAL[phase] ?? 'Starting';
+  box.querySelector('span').textContent = bad ? frameNow.why : { shoot: frameNow ? 'Whole body in view.' : 'Looking for you…', hold: 'Shot seen. Keep your arm up.', wait: 'Reading your shot.' }[phase] ?? '';
+  box.querySelector('svg').dataset.arrow = bad ? frameNow.arrow : '';
+  if (phase === 'hold' || phase === 'wait') $('bodyBox').toggleAttribute('hidden', true);
+  drawChecks();
 }
 function beep(notes) {
   if (!tones || !$('liveSound').checked) return;

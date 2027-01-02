@@ -110,7 +110,7 @@
         <label>Measure to call out <select id="liveMeasure"></select></label>
         <label>Camera <select id="liveCamera"><option value="environment">Back</option><option value="user">Front or webcam</option></select></label>
       </div>
-      <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say it aloud</label>
+      <label class="check" id="voiceRow" hidden><input type="checkbox" id="liveVoice" checked> Say each shot's number aloud</label>
       <label class="check"><input type="checkbox" id="liveSound" checked> Beep when ready for the next shot</label>
       <div class="row"><button id="liveStart" class="primary">Open the camera</button><span id="liveStatus" role="status"></span></div>
       <details>
@@ -120,6 +120,7 @@
           <li>Turn the phone <strong>sideways</strong> on a tripod, level, side-on to you. You (feet included) and the hoop both need to be in the picture, with sky above for the ball. Upright, the hoop rarely fits, so you tap each result instead.</li>
           <li>Stand so your <strong>shooting-hand side faces the camera</strong>.</li>
           <li><strong>Mark the hoop</strong> by tapping it, then size the ring to the rim. Roughly right is enough.</li>
+          <li><strong>Framing is shown, not spoken.</strong> Corners follow your body: lime is good, orange needs fixing. A striped edge marks where you are cut off, and the big word says what to do. The camera sees slightly more than the screen shows.</li>
           <li>The coloured edge is the signal. <strong>Shoot</strong>: ready. <strong>Hold</strong>: it saw your shot, so keep your arm up. <strong>Wait</strong>: it is reading it. Two rising beeps mean ready again; your phone must not be on silent.</li>
           <li>The count can be wrong, most likely on rim-outs or a ball that drops just in front of the net. Tap <strong>Made</strong> or <strong>Missed</strong> to correct the last shot. Shots it cannot judge are kept for you to settle at the end.</li>
           <li>Recordings stop at 10 minutes. The video stays on this device; save it from the recap if you want to keep it.</li>
@@ -134,18 +135,20 @@
 
     <div id="livePanel" role="dialog" aria-label="Live camera" hidden>
       <div id="liveView"><video id="liveVideo" muted playsinline></video><canvas id="liveSkeleton"></canvas>
-        <svg id="liveOver" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><ellipse id="ring" hidden></ellipse></svg></div>
+        <svg id="liveOver" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><path id="bodyBox" hidden></path><ellipse id="ring" hidden></ellipse></svg></div>
       <div id="liveTop">
         <div class="end"><button id="liveStop" aria-label="Close the camera"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button><span id="recTime" hidden></span></div>
         <div id="liveCount" role="group" aria-label="Tap to correct the last shot">
           <button data-count="make"><b>0</b> Made</button><button data-count="miss"><b>0</b> Missed</button><span data-count="unsure" hidden><b>0</b> Unsure</span></div>
         <div class="end right"><button id="hoopAgain" hidden>Hoop</button></div>
       </div>
+      <i id="liveEdge" aria-hidden="true"></i>
+      <ul id="frameChecks" aria-label="Framing"><li data-check="head">Head room</li><li data-check="feet">Feet</li><li data-check="size">Distance</li><li data-check="sides">Sides</li></ul>
       <p id="liveTip" role="status"></p>
-      <div id="aim" hidden><p id="aimText"></p>
+      <div id="aim" hidden><p id="aimFix" role="status"></p><p id="aimText"></p>
         <div class="row"><button id="ringLess" aria-label="Smaller ring" hidden>−</button><button id="ringMore" aria-label="Bigger ring" hidden>+</button><button id="ringDone" class="go" hidden>Count at this hoop</button><button id="noHoop">No hoop in view</button></div></div>
       <div id="liveFoot">
-        <div id="liveSignal" role="status"><strong></strong><span></span></div>
+        <div id="liveSignal" role="status"><svg viewBox="0 0 24 24" aria-hidden="true" data-arrow=""><path d="M12 3v17M4.5 12.5L12 20l7.5-7.5"/></svg><div><strong></strong><span></span></div></div>
         <div id="liveRead"><div id="liveValue"></div><div><p id="liveNote" role="status"></p><p id="liveSpeed"></p></div></div>
       </div>
       <div id="liveTaps" hidden><button data-count="miss">Miss</button><button data-count="make" class="go">Make</button></div>

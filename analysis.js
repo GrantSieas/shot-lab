@@ -250,13 +250,20 @@ export function measure(frames, release, hand, view) {
 }
 
 // Before a live shot: is the whole player in the picture, with room for the raised arm?
-export function framing(lm, height, hand) {
-  if (!lm) return 'nobody';
-  const j = SIDE[hand], clear = (k) => lm[k].v > 0.5 && lm[k].y < height;
-  if (!clear(j.knee) || !clear(j.ankle)) return 'feet';
-  const tall = lm[j.ankle].y - lm[0].y;
-  if (tall < 0.22 * height) return 'far';
-  return lm[0].y < 0.3 * tall ? 'headroom' : 'ok';
+export function framing(lm, width, height, hand) {
+  if (!lm) return { state: 'nobody', do: 'Step in', why: 'I cannot see you. Come closer or into view.', edge: '', arrow: '' };
+  const j = SIDE[hand], ankle = lm[j.ankle], clear = (k) => lm[k].v > 0.5 && lm[k].y < height;
+  const tall = Math.max(1, ankle.y - lm[0].y), above = lm[0].y - 0.3 * tall, below = height - ankle.y;
+  const xs = [0, j.shoulder, j.hip].map((k) => lm[k].x), reach = 0.12 * tall;
+  const feet = clear(j.knee) && clear(j.ankle), head = above >= 0, size = tall >= 0.22 * height;
+  const left = Math.min(...xs) < reach, right = Math.max(...xs) > width - reach, checks = { head, feet, size, sides: !left && !right };
+  const say = (state, what, why, edge, arrow) => ({ state, do: what, why, edge, arrow, checks });
+  if (!feet && ankle.y < height && lm[j.knee].y < height) return say('feet', 'Show feet', 'Something is hiding your legs or feet.', '', '');
+  if (!feet) return head && above > 0.1 * tall ? say('feet', 'Tilt down', 'Feet are cut off.', 'bottom', 'down') : say('feet', 'Step back', head ? 'Feet are cut off.' : 'Head room and feet are cut off.', 'bottom', 'back');
+  if (!size) return say('far', 'Closer', 'You look too small.', '', 'in');
+  if (!head) return below > 0.1 * tall ? say('headroom', 'Tilt up', 'More space is needed above you.', 'top', 'up') : say('headroom', 'Step back', 'More space is needed above you.', 'top', 'back');
+  if (left || right) return left && right ? say('side', 'Step back', 'You fill the picture.', '', 'back') : say('side', left ? 'Turn left' : 'Turn right', 'You are at the edge of the picture.', left ? 'left' : 'right', left ? 'left' : 'right');
+  return say('ok', '', '', '', '');
 }
 
 // ---------- ball flight ----------
