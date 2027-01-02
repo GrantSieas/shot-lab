@@ -22,6 +22,8 @@ const FORM = {
   trunkLean: ['Let your body stay a touch further forward at release.', 'Stay more upright at release.', 'Limited: better free-throw shooters leaned forward less in one study.', 'freeThrows'],
   releaseHeight: ['Release higher, at the top of your reach.', 'Do not force extra height. Release where it feels natural.', 'Mixed: makes were slightly higher in one study and slightly lower in another.', 'release'],
   releaseAngle: ['Put a little more arc on the ball.', 'Flatten the arc slightly.', 'Weak: a 2025 study found no angle difference between makes and misses.', 'release'],
+  entryAngle: ['Put a little more arc on the ball.', 'Flatten the arc slightly.', OWN],
+  arcPeak: ['Send the ball a little higher.', 'Keep the ball a little lower.', OWN],
   dipToRelease: ['Take a little more time from dip to release.', 'Move from dip to release a little quicker.', OWN],
   drift: ['Let your jump carry you slightly forward.', 'Land closer to where you took off.', OWN],
   followHold: ['Hold your follow-through until the ball reaches the rim.', 'Let your follow-through relax sooner.', OWN],

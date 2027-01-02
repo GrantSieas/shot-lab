@@ -247,6 +247,14 @@ body.live { overflow: hidden; }
 }
 @media (max-height: 340px) { #liveSignal span, #liveSpeed { display: none; } }
 
+/* ---------- the ball's flight ---------- */
+.flight { margin: 12px 0; } .flight .tiles { display: grid; grid-template-columns: repeat(3, 1fr); background: var(--ink); color: #fff; border-radius: 22px; padding: 12px 6px; } .flight .tiles > div { padding: 0 12px; min-width: 0; } .flight .tiles > div + div { border-left: 2px solid #3b394f; }
+.flight small, .flight .tiles span { display: block; font-size: 13px; font-weight: 600; line-height: 1.3; } .flight small { color: #bbb7cf; } .flight b { display: block; font: 800 clamp(38px, 10vw, 54px)/1 var(--display); white-space: nowrap; }
+.flight.playing .primary { opacity: .6; }
+.mark { background: var(--lav); color: var(--ink); border-radius: 24px; padding: 20px; margin: 0 0 32px; } .mark h3 { margin-top: 0; } .mark canvas { touch-action: none; cursor: crosshair; } .mark .row button:not(.primary) { background: #fff; color: var(--ink); min-width: 50px; } .mark .row .primary { background: var(--ink); color: #fff; }
+.arcs { margin: 18px 0; } .arcs canvas { width: 100%; height: auto; max-height: none; } .arcs table { margin: 12px 0 0; width: 100%; } .arcs th, .arcs td { text-align: left; padding: 8px 8px 8px 0; } .arcs td { font: 800 28px/1 var(--display); white-space: nowrap; } .arcs thead th { font-size: 13px; }
+.arcs tbody th { white-space: nowrap; } .arcs tbody th::before { content: ''; display: inline-block; width: 18px; height: 7px; border-radius: 4px; margin: 0 8px 2px 0; background: #2fe36a; } .arcs tbody th.miss::before { background: #ff8654; }
+
 /* ---------- after a session ---------- */
 #recap { background: var(--lav); color: var(--ink); border-radius: 24px; padding: 22px; margin: 0 0 28px; scroll-margin-top: 16px; }
 #recap h2 { font: 800 clamp(48px, 12vw, 76px)/.92 var(--display); text-transform: uppercase; margin: 14px 0 8px; } #recap p { margin: 6px 0; font-weight: 550; } #recap progress { width: 100%; height: 14px; }

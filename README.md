@@ -24,6 +24,7 @@ Then open http://localhost:8000. On a phone the camera needs HTTPS, for example 
 | `app.js` | Interface, storage and video processing |
 | `analysis.js` | Shot detection, measurements and statistics |
 | `live.js`, `tracker-worker.js` | Full-screen live camera mode |
+| `flight.js` | Follows the ball to the hoop, works out the arc, and draws the trail |
 | `rim.js` | Counts makes and misses from the picture around the hoop |
 | `court.js`, `evidence.js` | Court map; research behind the feedback |
 | `vendor/` | MediaPipe Tasks Vision and its models (Apache 2.0) |

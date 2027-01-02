@@ -3,7 +3,8 @@ import { METRICS, smooth, activeWindows, findShots, measure, compare, unusual, w
   MIN_AREA, areaStats, conditionEffect, missPattern } from './analysis.js';
 import { AREAS, area, courtSvg } from './court.js';
 import { startLive } from './live.js';
-import { EYE, eye, judgeEye } from './rim.js';
+import { EYE } from './rim.js';
+import { followBall, watchRim, workOut, paintFlight, paintAll } from './flight.js';
 import { formAdvice, SOURCES, TYPICAL } from './evidence.js';
 
 const $ = (id) => document.getElementById(id);
@@ -321,17 +322,18 @@ async function trackBall(video, { frames, times }, release, hand, onProgress, fi
 
 const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]];
 
-function draw(canvas, video, frame, hand, ball) {
+function draw(canvas, video, frame, hand, ball, flight, result) {
   const ctx = canvas.getContext('2d');
   const k = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight)); // phones limit total canvas memory
   canvas.width = Math.round(video.videoWidth * k); canvas.height = Math.round(video.videoHeight * k);
   if (video.stills && !video.image) return;
   ctx.drawImage(video.image ?? video, 0, 0, canvas.width, canvas.height);
-  if (ball) {
+  if (ball && !flight) {
     ctx.strokeStyle = '#dcfb55'; ctx.lineWidth = Math.max(1.5, canvas.height / 360);
     for (const p of ball.points) { ctx.beginPath(); ctx.arc(p.x * k, p.y * k, p.w * k / 2, 0, 7); ctx.stroke(); }
   }
   if (frame?.lm) skeleton(canvas, frame.lm, k, hand);
+  if (flight && frame) paintFlight(canvas, video, flight, frame.t - flight.t0, k, result);
 }
 
 function skeleton(canvas, points, k, hand) {
@@ -379,7 +381,7 @@ $('files').addEventListener('change', async (e) => {
   const problems = [], received = [];
   for (const [n, file] of files.entries()) {
     const say = (p, text) => { $('bar').value = p; $('progressText').textContent = (files.length > 1 ? `Clip ${n + 1} of ${files.length}: ` : '') + text; };
-    try { const got = await analyse(file, cfg, say, (card) => $('results').append(card)); received.push(got.note); problems.push(...got.problems); }
+    try { const got = await analyse(file, cfg, say, (card) => $('results').append(card)); received.push(got.note); problems.push(...got.problems); if (got.cards?.length && cfg.view === 'side') got.cards[0].before(await hoopPrompt(got, cfg)); }
     catch (err) {
       if (!cancelled) console.error(err);
       problems.push(`${file.name}: ${err.message || 'could not be analysed.'}`);
@@ -416,21 +418,45 @@ async function analyse(file, cfg, say, place, known) {
   if (seen < 0.8) problems.push(`${file.name}: you were only visible to the tracker in ${Math.round(seen * 100)}% of frames, so shots may be missing or wrong. Film closer, so you fill at least half the height of the picture.`);
   if (data.confirmed < 0.9) problems.push(`${file.name}: this browser could not confirm that every frame was in step, so check that the skeleton sits on your body before trusting the numbers.`);
   video.cards = found.length;
+  const flights = [], cards = [];
   for (const [s, shot] of found.entries()) {
-    let ball = null, { release } = shot;
+    let ball = null, outcome = null, { release } = shot;
+    const follow = (p) => say((s + p) / found.length, `Following the ball, shot ${s + 1} of ${found.length}`), told = known?.(data.frames[release].t);
     if (cfg.view === 'side') {
       try {
-        ball = await takeTurn(video, () => trackBall(video, data, release, cfg.hand, (p) => say((s + p) / found.length, `Following the ball, shot ${s + 1} of ${found.length}`)));
+        if (told?.hoop) {
+          const flight = await readFlight(video, data, release, cfg.hand, told.hoop, follow);
+          ball = fitFlight(flight.samples, data.frames, cfg.hand); outcome = flight.verdict; flights.push(flight);
+        } else ball = await takeTurn(video, () => trackBall(video, data, release, cfg.hand, follow));
       } catch (err) {
         if (cancelled) throw err;
         console.error(err); // the body measures are still good without the ball
       }
     }
-    const outcome = await known?.(video, data, release);
+    if (told?.result) outcome = { result: told.result };
     release = settleRelease(data.frames, release, ball);
-    place(await shotCard(file, video, data, release, cfg, s, found.length, ball, outcome));
+    const card = await shotCard(file, video, data, release, cfg, s, found.length, ball, outcome);
+    if (flights.at(-1)?.t0 === data.frames[shot.release].t) flights.at(-1).card = card;
+    cards.push(card); place(card);
   }
-  return { note, problems };
+  giveFlights(video, data, flights);
+  return { note, problems, video, data, cards };
+}
+
+// One shot's ball, from the hand to the hoop and after.
+async function readFlight(video, data, release, hand, hoop, onProgress) {
+  const look = async (t) => { look.at = await seek(video, t); return video; }, check = () => { if (cancelled) throw new Error('Cancelled.'); };
+  return takeTurn(video, async () => {
+    const got = await followBall({ frames: data.frames, times: data.times, release, hand, hoop, size: [video.videoWidth, video.videoHeight], canvas: work, find: boxes, look, check, onProgress: (p) => onProgress(p * 0.8) });
+    const { path, ...verdict } = await watchRim({ t0: got.t0, hoop, until: video.duration - 0.05, canvas: work, look, check });
+    onProgress(1);
+    return { ...got, hoop, path, verdict };
+  });
+}
+// The camera is the same for every shot in a video, so they are worked out together.
+function giveFlights(video, data, tracks) {
+  const mine = tracks.filter((t) => t.card);
+  workOut(mine, video.videoWidth, video.videoHeight, 1 / (data.fps || 30)).forEach((f, i) => mine[i].card.shot.setFlight(f));
 }
 
 // The arm-based release repeats better from shot to shot, so the ball only
@@ -474,7 +500,7 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
   const slider = h('input', { type: 'range', min: first, max: final, step: 1, 'aria-label': 'Scrub through frames' });
   const metricsBox = h('div', { class: 'scroll' });
   const saveState = h('span', { class: 'muted', role: 'status' });
-  let current = release, result = null, busy = false, wanted = null, saved = false;
+  let current = release, result = null, busy = false, wanted = null, saved = false, flight = null, playing = false;
 
   // Coalesce rapid slider movement into one seek at a time.
   async function show(i) {
@@ -485,7 +511,7 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
       const k = wanted; wanted = null; current = k;
       slider.value = k;
       await takeTurn(video, async () => {
-        try { await seek(video, times[k]); draw(canvas, video, frames[k], cfg.hand, ball); } catch { /* keep last frame */ }
+        try { await seek(video, times[k]); draw(canvas, video, frames[k], cfg.hand, ball, flight, record.result); } catch { /* keep last frame */ }
       });
     }
     busy = false;
@@ -495,10 +521,11 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
     result = measure(frames, release, cfg.hand, cfg.view);
     if (!result) return;
     if (cfg.view === 'side') result.metrics.releaseAngle = ball?.angle ?? null;
+    if (flight) Object.assign(result.metrics, { entryAngle: flight.entry, arcPeak: flight.peak, landing: flight.landing * 100 });
     record.metrics = result.metrics; record.quality = Math.round(result.quality * 100) / 100;
     metricsBox.replaceChildren(
       result.problem ? h('p', { class: 'warn' }, trackingAdvice(result.problem, cfg.hand, cfg.view)) : '',
-      h('table', {}, h('tbody', {}, METRICS[cfg.view].map((def) => h('tr', {},
+      h('table', {}, h('tbody', {}, METRICS[cfg.view].filter((def) => !def.traced || flight).map((def) => h('tr', {},
         h('td', {}, def.label, h('div', { class: 'muted' }, def.help)),
         h('td', { class: 'num' }, fmt(def, result.metrics[def.key])))))));
   }
@@ -509,15 +536,18 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
 
   const missRow = h('div', { class: 'dirs', hidden: true }, h('span', {}, 'Where did it miss?'),
     ['short', 'long', 'left', 'right'].map((d) => h('button', { 'data-dir': d, onclick: (e) => {
-      record.missDir = record.missDir === d ? '' : d;
-      for (const b of missRow.querySelectorAll('button')) b.classList.toggle('on', b.dataset.dir === record.missDir);
+      pickDir(record.missDir === d ? '' : d);
       dirty();
     } }, d[0].toUpperCase() + d.slice(1))));
+  const pickDir = (d) => { record.missDir = d; for (const b of missRow.querySelectorAll('button')) b.classList.toggle('on', b.dataset.dir === d); };
+  // A traced miss that was clearly long or short says so itself. It can still be changed.
+  const guessDir = () => { if (record.result === 'miss' && !record.missDir && Math.abs(flight?.landing ?? 0) >= 0.12) pickDir(flight.landing > 0 ? 'long' : 'short'); };
   const mark = (r) => {
     record.result = r;
     resultButtons.forEach((b, i) => b.classList.toggle('on', ['make', 'miss'][i] === r));
     missRow.hidden = r !== 'miss';
-    if (r === 'make') record.missDir = '';
+    if (r === 'make') pickDir('');
+    guessDir(); if (flight && !playing) show(current);
     saveButton.disabled = false;
     dirty(); card.shot.changed?.();
   };
@@ -540,9 +570,44 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
       ? 'Lime circles show where the ball was followed. Check that they sit on it, and that the release frame is right. If not, scrub to the right frame and set it.'
       : 'The release frame is an estimate from arm extension. If it is wrong, scrub to the right frame and set it.'
         + (cfg.view === 'side' ? ' The ball could not be followed on this shot, so its release angle is blank. Often it leaves the picture too soon: stand nearer the edge furthest from the basket.' : ''));
+  const flightBox = h('div', { class: 'flight', hidden: true });
+  // Plays the shot with the trail growing behind the ball.
+  async function play(rate) {
+    if (playing) { playing = false; return; }
+    playing = true; flightBox.classList.add('playing');
+    try {
+      await takeTurn(video, async () => {
+        const from = Math.max(0, flight.t0 - 0.7), to = flight.t0 + flight.end + 0.5;
+        await seek(video, from); video.shown = null; video.playbackRate = rate;
+        await new Promise((resolve, reject) => {
+          const limit = setTimeout(resolve, (to - from) / rate * 1000 + 4000), stop = () => { clearTimeout(limit); resolve(); };
+          const tick = (_, m) => {
+            const k = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+            paintFlight(canvas, video, flight, m.mediaTime - flight.t0, k, record.result);
+            if (!playing || m.mediaTime >= to || !card.isConnected) stop(); else video.requestVideoFrameCallback(tick);
+          };
+          video.requestVideoFrameCallback(tick); video.addEventListener('ended', stop, { once: true }); video.play().catch((err) => { clearTimeout(limit); reject(err); });
+        });
+      });
+    } catch (err) { console.error(err); saveState.textContent = 'The replay could not play. Use the slider instead.'; }
+    video.pause(); video.playbackRate = 1; video.shown = null;
+    const at = flight.t0 + flight.end + 0.2; current = Math.min(final, Math.max(first, frames.findIndex((f) => f.t >= at))); slider.value = current;
+    playing = false; flightBox.classList.remove('playing');
+  }
+  function setFlight(f) {
+    flight = f; if (!f) { flightBox.hidden = false; flightBox.replaceChildren(h('p', { class: 'muted' }, 'The flight could not be traced clearly on this shot, so there is no trail.')); return; }
+    const cm = Math.round(Math.abs(f.landing) * 100), tile = (name, value, note) => h('div', {}, h('small', {}, name), h('b', {}, value), h('span', {}, note));
+    flightBox.hidden = false;
+    flightBox.replaceChildren(h('div', { class: 'tiles' }, tile('Entry angle', `${Math.round(f.entry)}°`, 'into the hoop'), tile('Peak', `${f.peak.toFixed(1)} m`, 'above the rim'), tile('Landed', cm < 3 ? 'Centre' : `${cm} cm`, cm < 3 ? 'of the rim' : f.landing > 0 ? 'long' : 'short')),
+      video.requestVideoFrameCallback ? h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => play(1) }, 'Play shot'), h('button', { onclick: () => play(0.35) }, 'Slow replay')) : '');
+    explain.textContent = 'The green trail is the traced flight. Check that it sits on the ball, and that the release frame is right. If not, scrub to the right frame and set it.';
+    guessDir(); update(); show(Math.max(first, Math.min(final, frames.findIndex((x) => x.t >= f.t0 + f.hit))));
+  }
+
   const card = h('div', { class: 'card shot' },
     h('h3', {}, count > 1 ? `Shot ${index + 1} of ${count}, ${file.name}` : file.name),
-    h('div', { class: 'two' }, h('div', {}, canvas, slider,
+    h('div', { class: 'two' }, h('div', {}, canvas, flightBox, slider,
     h('div', { class: 'row' }, step('Back a frame', -1), step('On a frame', 1), jump('Dip', 'dip'), jump('Set point', 'set'), jump('Release', 'release'),
       h('button', { onclick: () => {
         if (!frames[current].lm) return;
@@ -555,7 +620,7 @@ async function shotCard(file, video, data, release, cfg, index, count, ball, out
     h('label', {}, count > 1 ? 'Shot from (later unsaved shots in this video follow)' : 'Shot from', spot),
     h('div', { class: 'row' }, saveButton, h('button', { onclick: () => { if (video.stills) video.stills.fill(null); else if (--video.cards === 0) URL.revokeObjectURL(video.src); card.remove(); card.shot.changed?.(); } }, 'Dismiss'), saveState),
     metricsBox)));
-  card.shot = { mark, save, outcome, get result() { return record.result; }, get unsaved() { return record.result && !saveButton.disabled; } };
+  card.shot = { mark, save, outcome, setFlight, start: release, get flight() { return flight; }, get result() { return record.result; }, get unsaved() { return record.result && !saveButton.disabled; } };
   if (['make', 'miss'].includes(outcome?.result)) mark(outcome.result);
   update();
   await show(release);
@@ -710,20 +775,17 @@ async function endLive(text) {
 // The recording gives finer pictures and catches shots the live view missed. Results already
 // counted carry over; the rest are judged from the video.
 async function analyseRecording(mine) {
-  const cards = [], used = new Set(), c = document.createElement('canvas');
+  const cards = [], used = new Set();
   $('liveStart').disabled = true;
   const lock = await navigator.wakeLock?.request('screen').catch(() => null); // a sleeping phone would stop the analysis
   try {
-    const got = await analyse(mine.file, mine.cfg, (p, text) => { mine.busy = { p, text }; renderRecap(mine); }, (card) => cards.push(card), async (video, data, release) => {
-      const at = data.frames[release].t, when = (s) => Math.abs((s.releasedAt - mine.recordedFrom) / 1000 - at);
+    const got = await analyse(mine.file, mine.cfg, (p, text) => { mine.busy = { p, text }; renderRecap(mine); }, (card) => cards.push(card), (at) => {
+      const when = (s) => Math.abs((s.releasedAt - mine.recordedFrom) / 1000 - at);
       const twin = mine.shots.filter((s) => !used.has(s) && when(s) < 0.8).sort((a, b) => when(a) - when(b))[0];
       if (twin) used.add(twin);
-      if (twin?.result === 'make' || twin?.result === 'miss') return { result: twin.result };
-      const hoop = twin?.hoop ?? mine.hoop, clip = []; if (!hoop) return null;
-      for (let t = at + 0.2; t < Math.min(at + 3.4, video.duration - 0.05); t += 1 / 20) { if (cancelled) throw new Error('Cancelled.'); await seek(video, t); clip.push({ t, px: eye(c, video, hoop) }); }
-      const verdict = judgeEye(clip);
-      return { ...verdict, clip: verdict.result === 'unsure' ? clip.filter((_, i) => i % 2 === 0).map((v) => v.px) : null };
+      return { hoop: twin?.hoop ?? mine.hoop, result: twin?.result === 'make' || twin?.result === 'miss' ? twin.result : null };
     });
+    if (got.cards) mine.arcs = await stillOf(got.video, got.data);
     mine.problems = got.problems;
   } catch (err) {
     if (!cancelled) console.error(err);
@@ -756,8 +818,56 @@ function renderRecap(mine) {
         cards.length ? h('p', {}, unsaved.length ? 'Each shot is below. Check them, then save.' : open.length ? '' : 'All shots are saved.') : '',
         h('div', { class: 'row' }, unsaved.length ? h('button', { class: 'primary', onclick: async (e) => { e.target.disabled = true; for (const c of unsaved) await c.shot.save(); } }, `Save ${unsaved.length} ${unsaved.length === 1 ? 'shot' : 'shots'}`) : '',
           mine.file ? h('button', { onclick: () => saveFile(mine.file.name, mine.file, mine.file.type, status) }, 'Save video') : '', status),
+        arcs(mine.arcs, cards),
         open.length ? [h('h3', {}, `${open.length} ${open.length === 1 ? 'shot' : 'shots'} to check`), ...open.map(checkRow)] : '']].flat(3));
 }
+// ---------- every flight together ----------
+// A picture of the scene to draw on.
+async function stillOf(video, data) {
+  const k = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight)), c = h('canvas', { width: Math.round(video.videoWidth * k), height: Math.round(video.videoHeight * k) });
+  try { await takeTurn(video, async () => { await seek(video, data.times[0]); c.getContext('2d').drawImage(video, 0, 0, c.width, c.height); }); } catch { /* the lines still make sense on black */ }
+  return { c, k };
+}
+function arcs(still, cards) {
+  const list = cards.map((c) => c.shot).filter((s) => s.flight);
+  if (!still || list.length < 2) return '';
+  const canvas = h('canvas', { width: still.c.width, height: still.c.height, role: 'img', 'aria-label': 'The flight of every traced shot' });
+  paintAll(canvas, still.c, list, still.k);
+  const row = (result, name) => { const f = list.filter((s) => s.result === result).map((s) => s.flight); if (!f.length) return ''; const land = Math.round(mean(f.map((x) => x.landing)) * 100);
+    return h('tr', {}, h('th', { class: result }, `${f.length} ${name}`), h('td', {}, `${Math.round(mean(f.map((x) => x.entry)))}°`), h('td', {}, `${mean(f.map((x) => x.peak)).toFixed(1)} m`), h('td', {}, land ? `${Math.abs(land)} cm ${land > 0 ? 'long' : 'short'}` : 'Centre')); };
+  return h('div', { class: 'arcs' }, h('h3', {}, 'Every shot together'), canvas,
+    h('table', {}, h('thead', {}, h('tr', {}, ['', 'Entry angle', 'Peak above rim', 'Landed'].map((t) => h('th', {}, t)))), h('tbody', {}, row('make', 'made'), row('miss', 'missed'))),
+    h('p', {}, 'Averages. With few shots, a difference here can be chance.'));
+}
+
+// An uploaded video does not say where the hoop is. One tap does, and then every shot in it
+// can be traced and judged.
+async function hoopPrompt({ video, data, cards }, cfg) {
+  const still = await stillOf(video, data), { k } = still, canvas = h('canvas', { width: still.c.width, height: still.c.height }), lm = data.frames[cards[0].shot.start].lm;
+  let hoop = null; const body = lm ? Math.max(...lm.map((p) => p.y)) - Math.min(...lm.map((p) => p.y)) : video.videoHeight / 2;
+  const paint = () => { const g = canvas.getContext('2d'); g.drawImage(still.c, 0, 0); if (!hoop) return; g.lineWidth = 3; g.strokeStyle = '#dcfb55'; g.beginPath(); g.ellipse(hoop.x * k, hoop.y * k, hoop.r * k, hoop.r * k * 0.42, 0, 0, 7); g.stroke(); };
+  const size = (f) => () => { hoop.r = Math.max(5, Math.min(video.videoWidth / 6, hoop.r * f)); paint(); };
+  const less = h('button', { disabled: true, 'aria-label': 'Smaller ring', onclick: size(1 / 1.1) }, '−'), more = h('button', { disabled: true, 'aria-label': 'Bigger ring', onclick: size(1.1) }, '+'), status = h('span', { role: 'status' });
+  const go = h('button', { class: 'primary', disabled: true, onclick: async () => {
+    for (const b of [go, less, more, $('files'), $('liveStart')]) b.disabled = true;
+    cancelled = false; $('progress').hidden = false; const tracks = [], left = cards.filter((c) => c.isConnected);
+    try {
+      for (const [i, card] of left.entries()) {
+        const t = await readFlight(video, data, card.shot.start, cfg.hand, hoop, (p) => { const text = `Following the ball, shot ${i + 1} of ${left.length}`; $('bar').value = (i + p) / left.length; $('progressText').textContent = status.textContent = text; });
+        tracks.push({ ...t, card });
+        if (!card.shot.result && ['make', 'miss'].includes(t.verdict.result)) card.shot.mark(t.verdict.result);
+      }
+      giveFlights(video, data, tracks); const box2 = h('div', { class: 'traced' }), fill = () => box2.replaceChildren(arcs(still, left.filter((c) => c.isConnected)));
+      for (const c of left) c.shot.changed = fill; fill(); box.replaceWith(box2);
+    } catch (err) { if (!cancelled) console.error(err); status.textContent = cancelled ? 'Stopped.' : 'The ball could not be traced in this video.'; for (const b of [go, less, more]) b.disabled = false; }
+    $('progress').hidden = true; $('files').disabled = $('liveStart').disabled = false;
+  } }, `Trace ${cards.length} ${cards.length === 1 ? 'shot' : 'shots'}`);
+  const at = (e) => { if (e.type === 'pointermove' && !e.buttons) return; const r = canvas.getBoundingClientRect(); hoop = { x: (e.clientX - r.left) / r.width * video.videoWidth, y: (e.clientY - r.top) / r.height * video.videoHeight, r: hoop?.r ?? body * 0.075 }; for (const b of [go, less, more]) b.disabled = false; paint(); };
+  canvas.addEventListener('pointerdown', at); canvas.addEventListener('pointermove', at);
+  const box = h('div', { class: 'mark' }, h('h3', {}, 'See the ball\'s flight'), h('p', {}, 'Tap the hoop, then fit the ring to the rim. Each shot is then traced, and marked as a make or a miss where that is clear. The camera must not move during the video.'), canvas, h('div', { class: 'row' }, less, more, go, status));
+  paint(); return box;
+}
+
 // A shot that could not be judged, with its moments at the hoop playing in a loop.
 function checkRow(card) {
   const clip = card.shot.outcome?.clip, screen = clip?.length ? h('canvas', { width: EYE, height: EYE, role: 'img', 'aria-label': 'The ball at the hoop' }) : null;
@@ -802,7 +912,7 @@ function drawChecks() {
 $('liveStop').addEventListener('click', () => endLive('Session finished.'));
 document.addEventListener('visibilitychange', () => { if (document.hidden && live) endLive('The session ended because the page was hidden.'); });
 
-for (const v of ['side', 'front']) for (const d of METRICS[v]) if (!d.rough && d.key !== 'followHold' && !$('liveMeasure').querySelector(`[value="${d.key}"]`)) $('liveMeasure').append(h('option', { value: d.key }, d.label));
+for (const v of ['side', 'front']) for (const d of METRICS[v]) if (!d.rough && !d.traced && d.key !== 'followHold' && !$('liveMeasure').querySelector(`[value="${d.key}"]`)) $('liveMeasure').append(h('option', { value: d.key }, d.label));
 
 // As soon as the body is tracked: show the number, unless it is the one that needs the ball.
 function liveShot(shot, view, hand) {
